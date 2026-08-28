@@ -1,0 +1,16 @@
+{
+  "name": "install-vs",
+  "version": "0.1.0",
+  "description": "Installs a selected public Visual Studio Enterprise release on Windows x64 through the /install-vs command.",
+  "author": {
+    "name": "Julio Damasceno",
+    "email": "v-jdamasceno@microsoft.com"
+  },
+  "keywords": [
+    "visual-studio",
+    "installer",
+    "windows",
+    "dotnet",
+    "developer-tools"
+  ]
+}

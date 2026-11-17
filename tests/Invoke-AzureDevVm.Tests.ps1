@@ -7,6 +7,7 @@ BeforeAll {
     $script:internalExamplePath = Join-Path $script:root '.agency\azure-dev-vm.internal-playwright.example.json'
     $script:installerPath = Join-Path $script:root 'scripts\Install-DeveloperToolchain.ps1'
     $script:downloaderPath = Join-Path $script:root 'scripts\Get-InternalVisualStudioBuild.ps1'
+    $script:sessionScriptPath = Join-Path $script:root 'scripts\Enable-InteractiveTestSession.ps1'
     $script:testDropCommit = '388a917efff9133063f280b465c3353c65d837e2'
     $script:testDropId = 'ef1dc867-4161-a54b-e605-3b8a94809892'
     $script:testDropBase = "https://vsdrop.microsoft.com/file/v1/Products/DevDiv/VS/$($script:testDropCommit)/$($script:testDropId);x86ret/enu"
@@ -23,6 +24,23 @@ BeforeAll {
         $path = Join-Path $TestDrive $Name
         $config | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $path
         return $path
+    }
+
+    function New-SessionConfigFile {
+        param(
+            [Parameter(Mandatory)][string] $Name,
+            [string] $Username = 'pwtester',
+            [bool] $Enabled = $true,
+            [string] $Image
+        )
+        $session = [pscustomobject]@{ enabled = $Enabled; username = $Username }
+        New-TestConfigFile -Name $Name -Mutate {
+            param($c)
+            $c | Add-Member -NotePropertyName interactiveTestSession -NotePropertyValue $session
+            if ($Image) {
+                $c.vm.image = $Image
+            }
+        }.GetNewClosure()
     }
 
     function New-PinnedBuild {
@@ -882,7 +900,11 @@ Describe 'Internal Visual Studio plan' {
         $download = [Array]::IndexOf($steps, 'Download the internal Visual Studio build')
         $download | Should -BeGreaterThan 0
         $download | Should -BeLessThan ([Array]::IndexOf($steps, 'Install the approved developer toolchain'))
-        $plan.artifacts.path | Should -Be @('scripts/Get-InternalVisualStudioBuild.ps1', 'scripts/Install-DeveloperToolchain.ps1')
+        $plan.artifacts.path | Should -Be @(
+            'scripts/Enable-InteractiveTestSession.ps1',
+            'scripts/Get-InternalVisualStudioBuild.ps1',
+            'scripts/Install-DeveloperToolchain.ps1'
+        )
 
         $arguments = $plan.commands[$download].arguments
         $arguments[[Array]::IndexOf($arguments, '--script') + 1] |
@@ -1105,5 +1127,293 @@ Describe 'VM-side internal Visual Studio download' {
         $message | Should -Not -Match 'secret token value'
         $message | Should -Not -Match ([regex]::Escape($script:testToken))
         @(Get-ChildItem -LiteralPath $programData -Force).Count | Should -Be 0
+    } -Skip:(-not $IsWindows)
+}
+
+Describe 'Interactive test session configuration' {
+    It 'accepts an enabled or disabled session' {
+        (Assert-Config -ConfigPath (New-SessionConfigFile -Name 'session.json')).interactiveTestSession.username |
+            Should -BeExactly 'pwtester'
+        (Assert-Config -ConfigPath (New-SessionConfigFile -Name 'session-off.json' -Enabled $false)).interactiveTestSession.enabled |
+            Should -BeFalse
+    }
+
+    It 'rejects <Case>' -ForEach @(
+        @{ Case = 'an upper-case user name'; Session = @{ enabled = $true; username = 'PwTester' }; Expected = '*schema*' }
+        @{ Case = 'a user name that is too short'; Session = @{ enabled = $true; username = 'pw' }; Expected = '*schema*' }
+        @{ Case = 'a user name longer than Windows allows'; Session = @{ enabled = $true; username = 'p' * 21 }; Expected = '*schema*' }
+        @{ Case = 'a user name starting with a digit'; Session = @{ enabled = $true; username = '1tester' }; Expected = '*schema*' }
+        @{ Case = 'a missing user name'; Session = @{ enabled = $true }; Expected = '*schema*' }
+        @{ Case = 'unknown settings'; Session = @{ enabled = $true; username = 'pwtester'; groups = 'Administrators' }; Expected = '*schema*' }
+        @{ Case = 'the bootstrap administrator'; Session = @{ enabled = $true; username = 'vmbootstrap' }; Expected = '*must differ from vm.adminUsername*' }
+        @{ Case = 'a name Azure reserves'; Session = @{ enabled = $true; username = 'guest' }; Expected = "*'guest' is reserved*" }
+        @{ Case = 'a built-in Windows account'; Session = @{ enabled = $true; username = 'defaultaccount' }; Expected = "*'defaultaccount' is reserved*" }
+    ) {
+        $path = New-TestConfigFile -Name 'invalid-session.json' -Mutate {
+            param($c) $c | Add-Member -NotePropertyName interactiveTestSession -NotePropertyValue ([pscustomobject] $Session)
+        }
+        { Assert-Config -ConfigPath $path } | Should -Throw $Expected
+    }
+}
+
+Describe 'Interactive test session plan' {
+    BeforeAll {
+        $config = Assert-Config -ConfigPath (New-SessionConfigFile -Name 'session.json')
+        $plan = New-AzureDevVmPlan -Config $config
+        $basePlan = New-AzureDevVmPlan -Config (Assert-Config -ConfigPath $script:examplePath)
+
+        function Get-RunCommandParameter {
+            param([Parameter(Mandatory)] $Command)
+            $start = [Array]::IndexOf($Command.arguments, '--parameters') + 1
+            $end = [Array]::IndexOf($Command.arguments, '--timeout-in-seconds')
+            return $Command.arguments[$start..($end - 1)]
+        }
+    }
+
+    It 'configures, restarts and verifies the session after installing the toolchain' {
+        $steps = @($plan.commands.step)
+        $steps[-4..-1] | Should -Be @(
+            'Install the approved developer toolchain',
+            'Configure the interactive test session',
+            'Restart the VM to sign in the test user',
+            'Verify the interactive test session'
+        )
+        $configure, $restart, $verify = $plan.commands[-3..-1]
+        $configure.kind | Should -BeExactly 'runCommand'
+        $configure.arguments | Should -Contain 'agency-config-session'
+        $configure.arguments | Should -Contain '__AGENCY_ARTIFACT__:scripts/Enable-InteractiveTestSession.ps1'
+        $configure.arguments | Should -Not -Contain '--protected-parameters'
+        Get-RunCommandParameter $configure | Should -Be @('Mode=Configure', 'Username=pwtester')
+        $restart.kind | Should -BeExactly 'az'
+        $restart.arguments | Should -Be @(
+            'vm', 'restart',
+            '--resource-group', $config.azure.resourceGroupName,
+            '--name', $config.vm.name,
+            '--only-show-errors'
+        )
+        $verify.kind | Should -BeExactly 'runCommand'
+        $verify.arguments | Should -Contain 'agency-verify-session'
+        Get-RunCommandParameter $verify | Should -Be @('Mode=Verify', 'Username=pwtester')
+        @($plan.artifacts | Where-Object path -eq 'scripts/Enable-InteractiveTestSession.ps1').Count | Should -Be 1
+    }
+
+    It 'adds nothing when the session is absent or disabled' {
+        $disabled = New-AzureDevVmPlan -Config (Assert-Config -ConfigPath (New-SessionConfigFile -Name 'session-off.json' -Enabled $false))
+        $disabled.planHash | Should -Be $basePlan.planHash
+        $basePlan.commands.step | Should -Not -Contain 'Restart the VM to sign in the test user'
+        $basePlan.artifacts.path | Should -Not -Contain 'scripts/Enable-InteractiveTestSession.ps1'
+        $basePlan.warnings | Should -Not -Match 'LSA secret'
+        $plan.planHash | Should -Not -Be $basePlan.planHash
+    }
+
+    It 'binds the test user into the approval hash' {
+        $other = New-AzureDevVmPlan -Config (Assert-Config -ConfigPath (New-SessionConfigFile -Name 'session-other.json' -Username 'uitester'))
+        $other.planHash | Should -Not -Be $plan.planHash
+    }
+
+    It 'warns that Windows 11 gives up the test desktop to remote sign-ins' {
+        $warnings = $plan.warnings -join "`n"
+        $warnings | Should -Match 'Windows 11 allows one interactive session'
+        $warnings | Should -Match 'LSA secret DefaultPassword, which VM administrators can read'
+        $warnings | Should -Match 'Group Policy or Intune'
+        $server = New-AzureDevVmPlan -Config (Assert-Config -ConfigPath (New-SessionConfigFile -Name 'session-server.json' `
+            -Image 'MicrosoftWindowsServer:WindowsServer:2025-datacenter-azure-edition:latest'))
+        $serverWarnings = $server.warnings -join "`n"
+        $serverWarnings | Should -Not -Match 'Windows 11'
+        $serverWarnings | Should -Match 'LSA secret'
+    }
+}
+
+Describe 'Interactive test session preflight' {
+    BeforeEach {
+        $script:requiredActions = [System.Collections.Generic.List[string]]::new()
+        Mock -ModuleName AzureDevVm Select-ConfiguredSubscription { }
+        Mock -ModuleName AzureDevVm Assert-AzureActionsAllowed { $RequiredActions | ForEach-Object { $script:requiredActions.Add($_) } }
+        Mock -ModuleName AzureDevVm Invoke-AzCommand {
+            switch (($Arguments[0..1]) -join ' ') {
+                'vm list-skus' {
+                    return (ConvertTo-Json -Depth 5 -InputObject @(@{
+                        name         = $Arguments[[Array]::IndexOf($Arguments, '--size') + 1]
+                        family       = 'standardDSv5Family'
+                        restrictions = @()
+                        capabilities = @(@{ name = 'vCPUs'; value = '8' })
+                    }))
+                }
+                'vm list-usage' { return '[]' }
+                'provider show' { return 'Registered' }
+                default { return $null }
+            }
+        }
+    }
+
+    It 'requires permission to restart the VM only when the session is enabled' {
+        Invoke-AzurePreflight -Config (Assert-Config -ConfigPath (New-SessionConfigFile -Name 'session.json'))
+        $script:requiredActions | Should -Contain 'Microsoft.Compute/virtualMachines/restart/action'
+        $script:requiredActions.Clear()
+        Invoke-AzurePreflight -Config (Assert-Config -ConfigPath $script:examplePath)
+        $script:requiredActions | Should -Contain 'Microsoft.Compute/virtualMachines/runCommands/write'
+        $script:requiredActions | Should -Not -Contain 'Microsoft.Compute/virtualMachines/restart/action'
+    }
+}
+
+Describe 'Interactive test session apply' {
+    BeforeEach {
+        $config = Assert-Config -ConfigPath (New-SessionConfigFile -Name 'session.json')
+        $plan = New-AzureDevVmPlan -Config $config
+        $script:calls = [System.Collections.Generic.List[string]]::new()
+        $script:failingRunCommand = $null
+        Mock -ModuleName AzureDevVm Invoke-AzCommand {
+            $verb = $Arguments[0..2] -join ' '
+            $name = if ($Arguments -contains '--run-command-name') {
+                $Arguments[[Array]::IndexOf($Arguments, '--run-command-name') + 1]
+            }
+            $script:calls.Add((@($verb, $name) | Where-Object { $_ }) -join ' ')
+            if ($verb -eq 'vm run-command show') {
+                $failed = $name -eq $script:failingRunCommand
+                return (@{
+                    instanceView = @{
+                        executionState = if ($failed) { 'Failed' } else { 'Succeeded' }
+                        exitCode       = if ($failed) { 1 } else { 0 }
+                        output         = if ($failed) { '' } else { 'AGENCY_SESSION user=pwtester state=active' }
+                    }
+                } | ConvertTo-Json -Depth 5)
+            }
+            return ''
+        }
+    }
+
+    It 'restarts the VM between configuring and verifying the session' {
+        Invoke-AzureDevVmPlan -Plan $plan -ExpectedPlanHash $plan.planHash | Should -Contain 'Verify the interactive test session'
+        $configure = $script:calls.IndexOf('vm run-command create agency-config-session')
+        $restart = $script:calls.IndexOf('vm restart --resource-group')
+        $verify = $script:calls.IndexOf('vm run-command create agency-verify-session')
+        $configure | Should -BeGreaterThan $script:calls.IndexOf('vm run-command create agency-install-toolchain')
+        $restart | Should -BeGreaterThan $configure
+        $verify | Should -BeGreaterThan $restart
+    }
+
+    It 'stops before restarting when <Step> fails' -ForEach @(
+        @{ Step = 'Install the approved developer toolchain'; RunCommand = 'agency-install-toolchain' }
+        @{ Step = 'Configure the interactive test session'; RunCommand = 'agency-config-session' }
+    ) {
+        $script:failingRunCommand = $RunCommand
+        { Invoke-AzureDevVmPlan -Plan $plan -ExpectedPlanHash $plan.planHash } | Should -Throw "*Step '$Step' failed*"
+        $script:calls | Should -Not -Contain 'vm restart --resource-group'
+        $script:calls | Should -Not -Contain 'vm run-command create agency-verify-session'
+        $script:calls | Should -Contain "vm run-command delete $RunCommand"
+    }
+
+    It 'fails apply when the test desktop does not start' {
+        $script:failingRunCommand = 'agency-verify-session'
+        { Invoke-AzureDevVmPlan -Plan $plan -ExpectedPlanHash $plan.planHash } |
+            Should -Throw "*Step 'Verify the interactive test session' failed*"
+        $script:calls | Should -Contain 'vm restart --resource-group'
+    }
+}
+
+Describe 'VM-side interactive test session' {
+    BeforeAll {
+        $sessionScript = Get-Content -LiteralPath $script:sessionScriptPath -Raw
+        $sessionAst = [System.Management.Automation.Language.Parser]::ParseFile($script:sessionScriptPath, [ref] $null, [ref] $null)
+
+        function Get-ScriptAssignmentValue {
+            param([Parameter(Mandatory)][string] $Variable)
+            $assignment = $sessionAst.Find({
+                param($node)
+                $node -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+                $node.Left.Extent.Text -ceq $Variable
+            }, $false)
+            return $assignment.Right
+        }
+    }
+
+    It 'validates the same user names as the host' {
+        $vmNames = & ([scriptblock]::Create((Get-ScriptAssignmentValue '$reservedNames').Extent.Text))
+        $hostNames = InModuleScope AzureDevVm { $script:ReservedAdminNames + $script:BuiltInLocalAccountNames }
+        ($vmNames | Sort-Object) -join ',' | Should -BeExactly (($hostNames | Sort-Object) -join ',')
+        $schema = Get-Content -LiteralPath (Join-Path $script:root '.agency\azure-dev-vm.schema.json') -Raw | ConvertFrom-Json
+        $pattern = $schema.properties.interactiveTestSession.properties.username.pattern
+        $sessionScript | Should -Match ([regex]::Escape("`$Username -cnotmatch '$pattern'"))
+    }
+
+    It 'never writes the password to the registry, files or output' {
+        $code = $sessionScript -split "`r?`n" | Where-Object { $_ -notmatch '^\s*(#|//)' }
+        $defaultPasswordLines = @($code | Where-Object { $_ -match 'DefaultPassword' } | ForEach-Object Trim)
+        $defaultPasswordLines | Should -Be @(
+            "[AgencyInteractiveSession.LsaSecret]::Store('DefaultPassword', `$pointer, `$password.Length)",
+            "Remove-MachineRegistryValue -SubKey `$winlogon -Name 'DefaultPassword'"
+        )
+        $code | Where-Object { $_ -match '\$password\b' } |
+            Where-Object { $_ -match 'Write-|Out-File|Set-Content|Add-Content|ConvertFrom-SecureString|PtrToString|NetworkCredential|"[^"]*\$password\b' } |
+            Should -BeNullOrEmpty
+        $sessionScript | Should -Match 'ZeroFreeGlobalAllocUnicode\(\$pointer\)'
+    }
+
+    It 'validates input, requires SYSTEM and checks refusals before changing the VM' {
+        $systemCheck = $sessionScript.IndexOf('.IsSystem)')
+        $systemCheck | Should -BeGreaterThan $sessionScript.IndexOf('$Username -cnotmatch')
+        foreach ($change in @(
+            'Add-Type -TypeDefinition',
+            'New-LocalUser -Name',
+            'Set-LocalUser -Name',
+            'Add-LocalGroupMember',
+            'Set-MachineRegistryValue -SubKey $winlogon',
+            "Invoke-PowerCfg -Arguments @('/change'"
+        )) {
+            $sessionScript.IndexOf($change) | Should -BeGreaterThan $systemCheck -Because $change
+        }
+        $createAccount = $sessionScript.IndexOf('$password = New-RandomPassword')
+        $sessionScript.LastIndexOf('Assert-TestAccount -Account $existing[0]') | Should -BeLessThan $createAccount
+        $sessionScript.IndexOf("@('legalnoticecaption', 'legalnoticetext')") | Should -BeLessThan $createAccount
+    }
+
+    It 'generates long random passwords that meet Windows complexity rules' {
+        . ([scriptblock]::Create((Get-ScriptFunctionText -Path $script:sessionScriptPath -Name @('Get-RandomIndex', 'Test-CharactersContain', 'New-RandomPassword'))))
+        $passwordLength = 32
+        $Username = 'abc'
+        $passwords = foreach ($attempt in 1..40) {
+            $secure = New-RandomPassword
+            $secure.IsReadOnly() | Should -BeTrue
+            [System.Net.NetworkCredential]::new('', $secure).Password
+        }
+        foreach ($password in $passwords) {
+            $password.Length | Should -Be 32
+            $password | Should -MatchExactly '[A-Z]'
+            $password | Should -MatchExactly '[a-z]'
+            $password | Should -Match '[0-9]'
+            $password | Should -Match '[^A-Za-z0-9]'
+            $password | Should -Not -Match 'abc'
+        }
+        @($passwords | Sort-Object -Unique).Count | Should -Be 40
+        Test-CharactersContain -Characters 'xxABcxx'.ToCharArray() -Value 'abc' | Should -BeTrue
+        Test-CharactersContain -Characters 'xxabxcx'.ToCharArray() -Value 'abc' | Should -BeFalse
+    }
+
+    It 'compiles its LSA and console session helpers in Windows PowerShell' {
+        $sourcePath = Join-Path $TestDrive 'native.cs'
+        Set-Content -LiteralPath $sourcePath -Value (Get-ScriptAssignmentValue '$nativeSource').Expression.Value
+        $probe = @"
+Add-Type -TypeDefinition ([IO.File]::ReadAllText('$sourcePath'))
+`$store = [AgencyInteractiveSession.LsaSecret].GetMethod('Store')
+`$session = [AgencyInteractiveSession.ConsoleSession]::WTSGetActiveConsoleSessionId()
+try { [AgencyInteractiveSession.LsaSecret]::Store('DefaultPassword', [IntPtr]::Zero, 0); `$guard = 'none' }
+catch { `$guard = `$_.Exception.InnerException.GetType().Name }
+(@(`$store.GetParameters() | ForEach-Object { `$_.ParameterType.Name }) -join ',') + '|' + (`$session -is [uint32]) + '|' + `$guard
+"@
+        $encoded = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($probe))
+        $result = (powershell.exe -NoProfile -NonInteractive -EncodedCommand $encoded) -join "`n"
+        $result | Should -BeExactly 'String,IntPtr,Int32|True|ArgumentOutOfRangeException'
+    } -Skip:(-not $IsWindows)
+
+    It 'rejects <Case> before changing the VM' -ForEach @(
+        @{ Case = 'a mode in the wrong case'; Parameters = @{ Mode = 'configure'; Username = 'pwtester' }; Expected = "*Unsupported Mode 'configure'*" }
+        @{ Case = 'an upper-case user name'; Parameters = @{ Mode = 'Configure'; Username = 'PwTester' }; Expected = "*Invalid Username 'PwTester'*" }
+        @{ Case = 'a reserved user name'; Parameters = @{ Mode = 'Configure'; Username = 'administrator' }; Expected = "*'administrator' is reserved*" }
+        @{ Case = 'a caller other than SYSTEM'; Parameters = @{ Mode = 'Configure'; Username = 'pwtester' }; Expected = '*must run as SYSTEM*' }
+    ) {
+        $programData = Join-Path $TestDrive ('programdata-' + [Guid]::NewGuid().ToString('n'))
+        New-Item -ItemType Directory -Path $programData | Out-Null
+        Invoke-WindowsPowerShellScript -Path $script:sessionScriptPath -ProgramData $programData -Parameters $Parameters |
+            Should -BeLike $Expected
     } -Skip:(-not $IsWindows)
 }

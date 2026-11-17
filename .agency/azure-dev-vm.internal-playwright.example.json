@@ -57,5 +57,9 @@
   "autoShutdown": {
     "time": "1900",
     "timeZone": "Pacific Standard Time"
+  },
+  "interactiveTestSession": {
+    "enabled": true,
+    "username": "pwtester"
   }
 }

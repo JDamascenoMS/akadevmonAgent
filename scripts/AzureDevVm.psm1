@@ -13,6 +13,8 @@ $script:ReservedAdminNames = @(
     'backup', 'console', 'david', 'guest', 'john', 'owner', 'root', 'server',
     'sql', 'support', 'support_388945a0', 'sys', 'test2', 'test3'
 )
+# Built-in Windows accounts that the interactive test user must never reuse.
+$script:BuiltInLocalAccountNames = @('defaultaccount', 'wdagutilityaccount')
 $script:VsDropHost = 'vsdrop.microsoft.com'
 # vsdrop answers 401 with this resource and tenant in WWW-Authenticate.
 $script:VsDropResource = 'https://microsoft.onmicrosoft.com/c7d9c532-1caa-435b-b505-59ee3c539f04'
@@ -53,6 +55,17 @@ function Assert-Config {
     $config = $raw | ConvertFrom-Json -Depth 20
     if ($script:ReservedAdminNames -contains $config.vm.adminUsername.ToLowerInvariant()) {
         throw "vm.adminUsername '$($config.vm.adminUsername)' is reserved by Azure."
+    }
+
+    $session = Get-PropertyValue $config 'interactiveTestSession'
+    if ($session) {
+        $testUser = [string] $session.username
+        if ($testUser -ieq $config.vm.adminUsername) {
+            throw 'interactiveTestSession.username must differ from vm.adminUsername; the test user is a separate non-administrator account.'
+        }
+        if ($script:ReservedAdminNames -contains $testUser -or $script:BuiltInLocalAccountNames -contains $testUser) {
+            throw "interactiveTestSession.username '$testUser' is reserved."
+        }
     }
 
     $duplicates = $config.access |
@@ -333,6 +346,17 @@ function Get-ResourceIds {
     }
 }
 
+function Get-InteractiveTestUsername {
+    param([Parameter(Mandatory)][pscustomobject] $Config)
+
+    # Returns the test user name when the interactive session is enabled.
+    $session = Get-PropertyValue $Config 'interactiveTestSession'
+    if ($session -and $session.enabled) {
+        return [string] $session.username
+    }
+    return $null
+}
+
 function New-AzureDevVmPlan {
     [CmdletBinding()]
     param(
@@ -403,6 +427,14 @@ function New-AzureDevVmPlan {
         if (-not $VisualStudioBuild.verified) {
             $warnings.Add('The pinned internal Visual Studio build was not checked against vsdrop in this offline plan. Apply verifies its hashes before changing anything.')
         }
+    }
+    $testUsername = Get-InteractiveTestUsername -Config $Config
+    if ($testUsername) {
+        if ($Config.vm.image.StartsWith('MicrosoftWindowsDesktop:', [System.StringComparison]::Ordinal)) {
+            $warnings.Add("Windows 11 allows one interactive session at a time. Signing in to the VM over RDP or Bastion disconnects the '$testUsername' desktop and headed tests cannot run until the VM restarts. Use the Windows Server 2025 image to keep remote sign-ins separate from the test desktop.")
+        }
+        $warnings.Add("The local test user '$testUsername' signs in automatically whenever the VM starts, with screen locking and sleep turned off. Its password is generated on the VM and stored as the LSA secret DefaultPassword, which VM administrators can read. Anyone who reaches the VM console gets that desktop.")
+        $warnings.Add('Group Policy or Intune settings such as a sign-in message or an enforced idle lock can block or end the automatic sign-in. The verification step fails if the desktop does not start.')
     }
 
     $secrets.Add([pscustomobject]@{ name = 'admin-password'; kind = 'generatedPassword' })
@@ -534,6 +566,28 @@ function New-AzureDevVmPlan {
         -ArtifactPath 'scripts/Install-DeveloperToolchain.ps1' `
         -Parameters $installParameters `
         -TimeoutSeconds 14400))
+
+    if ($testUsername) {
+        $artifactPaths.Add('scripts/Enable-InteractiveTestSession.ps1')
+        $commands.Add((New-RunCommandPlanEntry -Config $Config `
+            -Step 'Configure the interactive test session' `
+            -RunCommandName 'agency-config-session' `
+            -ArtifactPath 'scripts/Enable-InteractiveTestSession.ps1' `
+            -Parameters @('Mode=Configure', "Username=$testUsername") `
+            -TimeoutSeconds 900))
+        $commands.Add((New-PlanCommand -Step 'Restart the VM to sign in the test user' -Arguments @(
+            'vm', 'restart',
+            '--resource-group', $Config.azure.resourceGroupName,
+            '--name', $Config.vm.name,
+            '--only-show-errors'
+        )))
+        $commands.Add((New-RunCommandPlanEntry -Config $Config `
+            -Step 'Verify the interactive test session' `
+            -RunCommandName 'agency-verify-session' `
+            -ArtifactPath 'scripts/Enable-InteractiveTestSession.ps1' `
+            -Parameters @('Mode=Verify', "Username=$testUsername") `
+            -TimeoutSeconds 1200))
+    }
 
     New-ApprovedPlanObject `
         -ResourceId $ids.Vm `
@@ -825,6 +879,9 @@ function Invoke-AzurePreflight {
     )
     if ($Config.azure.createResourceGroup -and -not $group) {
         $targetActions += 'Microsoft.Resources/subscriptions/resourceGroups/write'
+    }
+    if (Get-InteractiveTestUsername -Config $Config) {
+        $targetActions += 'Microsoft.Compute/virtualMachines/restart/action'
     }
     Assert-AzureActionsAllowed -Scope $targetScope -RequiredActions $targetActions
     Assert-AzureActionsAllowed -Scope $ids.Subnet -RequiredActions @(

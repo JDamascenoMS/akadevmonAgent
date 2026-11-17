@@ -19,13 +19,14 @@ It can run directly as a repository agent or be installed as an Agency/Copilot p
 - Auto-shutdown is created as a `Microsoft.DevTestLab/schedules` resource so that the configured Windows time zone ID is honored. `az vm auto-shutdown` always uses UTC.
 - Preflight selects the configured subscription, then verifies that it belongs to the configured tenant.
 - Provisioning stops on the first failure and reports partial state. It never silently deletes resources.
+- The optional interactive test user is a local non-administrator whose password is generated on the VM and stored only as an LSA secret. See [Interactive test session](#interactive-test-session).
 
 ## Prerequisites
 
 - Agency with the GitHub Copilot engine.
 - PowerShell 7.4 or later.
 - Azure CLI authenticated to the configured tenant (`az login --tenant <tenant-id>`). On Windows, use the MSI or winget installation, which bundles Python next to `az.cmd`. Other batch-shim installations are refused.
-- Azure permissions to create the VM and related resources, install VM extensions, and create VM-scoped role assignments.
+- Azure permissions to create the VM and related resources, install VM extensions, and create VM-scoped role assignments. Restarting the VM is also required when `interactiveTestSession` is enabled.
 - An existing VNet and subnet with approved private client connectivity, private name resolution, and outbound HTTPS access for Azure/Entra endpoints, `dot.net`, `aka.ms`, and Visual Studio downloads. Internal builds also need `vsdrop.microsoft.com` and the storage locations it redirects to.
 - Same-tenant Entra user or group object IDs. Guest accounts cannot sign in through `AADLoginForWindows`.
 
@@ -89,6 +90,40 @@ Preinstall.exe runs once as SYSTEM with no arguments, before Visual Studio is in
 
 - The Visual Studio bootstrapper runs as SYSTEM and downloads the channel manifest and payloads from vsdrop itself. Whether it can authenticate to vsdrop without the user's token has not been verified on a real VM. If it cannot, the install step fails after Preinstall.exe has run.
 - Whether Entra issues vsdrop tokens to Azure CLI (rather than returning `AADSTS65001`) has not been verified.
+
+## Interactive test session
+
+Headed UI tests, such as headed Playwright, need a signed-in, unlocked desktop. Set `interactiveTestSession` to make a local test user sign in automatically whenever the VM starts:
+
+```json
+"interactiveTestSession": { "enabled": true, "username": "pwtester" }
+```
+
+The user name has 3-20 lower-case letters and digits and starts with a letter. It must differ from `vm.adminUsername` and cannot be a name Azure reserves or a built-in Windows account. Omitting the setting or setting `enabled` to `false` leaves the plan unchanged.
+
+After the toolchain is installed, apply runs three more steps:
+
+1. [`scripts/Enable-InteractiveTestSession.ps1`](scripts/Enable-InteractiveTestSession.ps1) runs as SYSTEM in `Configure` mode. It creates the user as a member of Users only and generates a random 32-character password on the VM. It stores the password as the LSA secret `DefaultPassword` and turns on Winlogon automatic sign-in. It also turns off the idle lock, display and sleep timeouts, the password prompt on wake, the first sign-in animation, and the privacy settings screen. It sets `DevicePasswordLessBuildVersion` to 0, because otherwise Windows 11 can hide the password sign-in that automatic sign-in uses.
+2. The VM restarts. This needs `Microsoft.Compute/virtualMachines/restart/action`, which preflight checks only when the session is enabled.
+3. The script runs in `Verify` mode. It waits up to 10 minutes for the user's desktop to be running in the active console session with no sign-in or lock screen showing, and fails if a screen saver is configured for the user. Apply fails if the desktop does not start.
+
+Running `Configure` again for a user this tool created resets its password. Before changing anything, the script refuses an existing account that this tool did not create, an account that is a member of Administrators, and a configured sign-in message (`legalnoticecaption` or `legalnoticetext`), because Windows cannot sign in automatically while a sign-in message is set.
+
+### Windows 11 or Windows Server 2025
+
+Windows 11 allows one interactive session at a time. Signing in over RDP or Bastion, as any user, disconnects the test user's desktop, and headed tests cannot run until the VM restarts. Windows Server 2025 keeps remote sign-ins in separate sessions, so you can connect while the test desktop keeps running. [`.agency/azure-dev-vm.internal-playwright.example.json`](.agency/azure-dev-vm.internal-playwright.example.json) uses Windows Server 2025, and the plan warns when the session is enabled on Windows 11.
+
+### Security trade-offs
+
+- The password never leaves the VM. It is not part of the plan, and is never printed, logged, written to a file, or stored in the registry. Any existing plaintext Winlogon `DefaultPassword` value is removed, because Windows would use it instead of the LSA secret.
+- VM administrators can read the LSA secret. The test desktop stays unlocked, so anyone who reaches the VM console gets it.
+- Group Policy or Intune settings applied after `Configure`, such as a sign-in message or an enforced idle lock, can block or end automatic sign-in. `Verify` reports which check failed.
+
+### Not yet verified on a VM
+
+- Automatic sign-in of a local user on a Microsoft Entra joined Windows Server 2025 VM with `DefaultDomainName` set to the computer name.
+- Whether turning off the first sign-in animation and the privacy settings screen is enough for the first automatic sign-in to reach the desktop.
+- Whether every `powercfg` change is accepted on Azure VM sizes.
 
 ## Run through Agency
 
@@ -172,6 +207,8 @@ pwsh -NoProfile -File .\scripts\Invoke-AzureDevVm.ps1 `
 The VM uses `AADLoginForWindows` and a system-assigned managed identity. For passwordless RDP, use a supported Windows client, select **Use a web account to sign in to the remote computer**, and connect using a private DNS hostname that matches the Entra device name. The web-account flow does not accept an IP address.
 
 The client must reach the private subnet through an approved corporate connection. Conditional Access and tenant policy still apply.
+
+On Windows 11 with `interactiveTestSession` enabled, connecting disconnects the test user's desktop until the VM restarts.
 
 ## Troubleshoot and lifecycle
 

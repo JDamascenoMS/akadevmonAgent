@@ -9,6 +9,7 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
 
 $allowedSdkPackages = @(
     'Microsoft.DotNet.SDK.8',
@@ -36,7 +37,9 @@ function ConvertFrom-List {
     if ([string]::IsNullOrWhiteSpace($Value)) {
         return @()
     }
-    return @($Value.Split(',', [System.StringSplitOptions]::RemoveEmptyEntries))
+    # Run Command may flatten comma-separated values into space-separated
+    # arrays before binding, so both separators are accepted.
+    return @($Value -split '[\s,]+' | Where-Object { $_ })
 }
 
 function Assert-Allowlisted {
@@ -83,8 +86,73 @@ function Assert-MicrosoftSigned {
     }
 }
 
-$workDirectory = Join-Path $env:ProgramData 'Agency\AzureDevVm'
-New-Item -ItemType Directory -Force -Path $workDirectory | Out-Null
+function New-ProtectedDirectorySecurity {
+    $security = New-Object System.Security.AccessControl.DirectorySecurity
+    $security.SetAccessRuleProtection($true, $false)
+    foreach ($sid in @('S-1-5-18', 'S-1-5-32-544')) {
+        $security.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule(
+            (New-Object System.Security.Principal.SecurityIdentifier($sid)),
+            'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow'
+        )))
+    }
+    return $security
+}
+
+function Initialize-ProtectedDirectory {
+    param([Parameter(Mandatory)][string] $Path)
+
+    # ProgramData lets standard users create folders they own. Executables are
+    # only staged under directories that only SYSTEM and Administrators control.
+    $trustedOwners = @(
+        'S-1-5-18',
+        'S-1-5-32-544',
+        'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
+    )
+    $security = New-ProtectedDirectorySecurity
+    if (Test-Path -LiteralPath $Path) {
+        $item = Get-Item -LiteralPath $Path -Force
+        if (-not $item.PSIsContainer -or ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
+            throw "Refusing to use '$Path': it is not a plain directory."
+        }
+        $owner = (Get-Acl -LiteralPath $Path).GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+        if ($owner -notin $trustedOwners) {
+            throw "Refusing to use '$Path': it is owned by '$owner', not SYSTEM or Administrators."
+        }
+        [System.IO.Directory]::SetAccessControl($Path, $security)
+    }
+    else {
+        [System.IO.Directory]::CreateDirectory($Path, $security) | Out-Null
+    }
+}
+
+function New-ProtectedWorkDirectory {
+    param([Parameter(Mandatory)][string] $Parent)
+
+    $path = Join-Path $Parent ([Guid]::NewGuid().ToString('n'))
+    [System.IO.Directory]::CreateDirectory($path, (New-ProtectedDirectorySecurity)) | Out-Null
+    return $path
+}
+
+function Write-VisualStudioLogTail {
+    param([Parameter(Mandatory)][datetime] $Since)
+
+    $logs = @(Get-ChildItem -LiteralPath ([System.IO.Path]::GetTempPath()) -Filter 'dd_*.log' -File -ErrorAction SilentlyContinue |
+        Where-Object LastWriteTime -ge $Since |
+        Sort-Object LastWriteTime -Descending |
+        Select-Object -First 2)
+    foreach ($log in $logs) {
+        Write-Output "--- Last lines of $($log.Name) ---"
+        Get-Content -LiteralPath $log.FullName -Tail 60 -ErrorAction SilentlyContinue | Write-Output
+    }
+}
+
+$agencyRoot = Join-Path $env:ProgramData 'Agency'
+$stateRoot = Join-Path $agencyRoot 'AzureDevVm'
+$toolchainRoot = Join-Path $stateRoot 'toolchain'
+foreach ($directory in @($agencyRoot, $stateRoot, $toolchainRoot)) {
+    Initialize-ProtectedDirectory -Path $directory
+}
+$workDirectory = New-ProtectedWorkDirectory -Parent $toolchainRoot
 
 $dotnetInstallPath = Join-Path $workDirectory 'dotnet-install.ps1'
 Invoke-WebRequest -UseBasicParsing -Uri 'https://dot.net/v1/dotnet-install.ps1' -OutFile $dotnetInstallPath
@@ -120,10 +188,13 @@ foreach ($component in $componentList) {
 if ($includeRecommendedValue) {
     $installerArguments += '--includeRecommended'
 }
+$installStarted = Get-Date
 $installation = Start-Process -FilePath $bootstrapperPath -ArgumentList $installerArguments -Wait -PassThru
 if ($installation.ExitCode -notin @(0, 3010)) {
+    Write-VisualStudioLogTail -Since $installStarted
     throw "Visual Studio bootstrapper failed for edition '$VisualStudioEdition' (exit $($installation.ExitCode))."
 }
+Remove-Item -LiteralPath $workDirectory -Recurse -Force -ErrorAction SilentlyContinue
 
 $localUser = Get-LocalUser -Name $AdminUsername -ErrorAction Stop
 if ($localUser.Enabled) {

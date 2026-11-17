@@ -10,17 +10,21 @@ It can run directly as a repository agent or be installed as an Agency/Copilot p
 - Configuration is strict JSON; arbitrary commands, scripts, package sources, and package identifiers are rejected.
 - Planning performs Azure preflight checks but changes nothing.
 - Apply requires the SHA-256 hash of the exact reviewed command plan.
-- The hash also covers the VM-side installation script, so changing it invalidates approval.
-- A strong local bootstrap password is generated only in memory for Azure VM creation. It is not read from configuration or printed. It is never passed on the Azure CLI command line, where other local processes could read it; instead it is written to a temporary file that only the invoking user can read, passed with Azure CLI `@file` syntax, then overwritten and deleted. The local bootstrap account is disabled after toolchain installation succeeds.
-- The VM-side installer verifies that `dotnet-install.ps1` and the Visual Studio bootstrapper carry a valid Authenticode signature from Microsoft Corporation before executing them, so a compromised endpoint or proxy cannot turn a download into SYSTEM-level code execution.
-- Toolchain setup uses managed Run Command with a four-hour timeout to accommodate Visual Studio workloads.
+- The hash also covers the content of every VM-side script, so changing one invalidates approval. Plans contain no local absolute paths. At apply time each script is copied to a private directory and re-hashed; that verified copy is what Azure CLI uploads.
+- Plan values that Azure CLI would expand as `@file` references (for example a tag value starting with `@`) are rejected. Only runtime placeholders become `@file` references.
+- Runtime secrets, such as the strong bootstrap password, are generated only at apply time. They are never read from configuration, printed, or included in the plan or its hash. They are never passed on the Azure CLI command line, where other local processes could read them. Instead they are written to a per-run directory that only the invoking user can read and passed with Azure CLI `@file` syntax. The directory is overwritten and deleted when apply finishes. Secret values are redacted from every error message. The local bootstrap account is disabled after toolchain installation succeeds.
+- On Windows, Azure CLI is invoked through its bundled Python rather than the `az.cmd` batch shim. `cmd.exe` would otherwise drop empty arguments, strip JSON quotes, and expand `%VAR%`, `^`, and `&`.
+- The VM-side installer verifies that `dotnet-install.ps1` and the Visual Studio bootstrapper carry a valid Authenticode signature from Microsoft Corporation before executing them, so a compromised endpoint or proxy cannot turn a download into SYSTEM-level code execution. Downloads are staged in fresh directories under `C:\ProgramData\Agency` that only SYSTEM and Administrators can change. The installer refuses pre-existing directories owned by other users, and refuses reparse points.
+- Toolchain setup uses managed Run Command with a four-hour timeout to accommodate Visual Studio workloads. Azure CLI reports success even when a Run Command script fails, so apply reads the instance view and fails unless the execution succeeded with exit code 0. The script output tail is included in the error. The Run Command resource is always deleted afterwards.
+- Auto-shutdown is created as a `Microsoft.DevTestLab/schedules` resource so that the configured Windows time zone ID is honored. `az vm auto-shutdown` always uses UTC.
+- Preflight selects the configured subscription, then verifies that it belongs to the configured tenant.
 - Provisioning stops on the first failure and reports partial state. It never silently deletes resources.
 
 ## Prerequisites
 
 - Agency with the GitHub Copilot engine.
-- PowerShell 7.
-- Azure CLI authenticated to the configured tenant (`az login --tenant <tenant-id>`).
+- PowerShell 7.4 or later.
+- Azure CLI authenticated to the configured tenant (`az login --tenant <tenant-id>`). On Windows, use the MSI or winget installation, which bundles Python next to `az.cmd`. Other batch-shim installations are refused.
 - Azure permissions to create the VM and related resources, install VM extensions, and create VM-scoped role assignments.
 - An existing VNet and subnet with approved private client connectivity, private name resolution, and outbound HTTPS access for Azure/Entra endpoints, `dot.net`, `aka.ms`, and Visual Studio downloads.
 - Same-tenant Entra user or group object IDs. Guest accounts cannot sign in through `AADLoginForWindows`.
@@ -142,8 +146,8 @@ Deletion is intentionally outside the agent workflow. Review all resources in th
 
 ## Test
 
-Tests mock no Azure service because they exercise local validation and deterministic planning only:
+Tests never contact Azure. They exercise local validation and deterministic planning. Apply logic runs against a mocked Azure CLI, and argument passing is checked with a stand-in process. Pester 5 or later is required:
 
 ```powershell
-Invoke-Pester .\tests\Invoke-AzureDevVm.Tests.ps1
+pwsh -NoProfile -Command "Import-Module Pester -MinimumVersion 5.0; Invoke-Pester -Path .\tests -Output Detailed"
 ```

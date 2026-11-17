@@ -1,3 +1,4 @@
+#Requires -Version 7.4
 [CmdletBinding(DefaultParameterSetName = 'Plan')]
 param(
     [Parameter(Mandatory)]
@@ -50,6 +51,9 @@ Write-Output "Plan hash: $($generatedPlan.planHash)"
 Write-Output "Target: $($generatedPlan.resourceId)"
 if ($Offline) {
     Write-Warning 'Offline plan: Azure authentication, resource availability, permissions, networking, and collisions were not checked.'
+}
+foreach ($warning in $generatedPlan.warnings) {
+    Write-Warning $warning
 }
 Write-Output ''
 foreach ($command in $generatedPlan.commands) {

@@ -186,7 +186,97 @@
             "components",
             "includeRecommended"
           ],
+          "if": {
+            "properties": {
+              "source": {
+                "const": "internal"
+              }
+            },
+            "required": [
+              "source"
+            ]
+          },
+          "then": {
+            "required": [
+              "internal"
+            ]
+          },
+          "else": {
+            "not": {
+              "required": [
+                "internal"
+              ]
+            }
+          },
           "properties": {
+            "source": {
+              "enum": [
+                "public",
+                "internal"
+              ],
+              "default": "public"
+            },
+            "internal": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "majorVersion",
+                "channel",
+                "build"
+              ],
+              "properties": {
+                "majorVersion": {
+                  "enum": [
+                    17,
+                    18
+                  ]
+                },
+                "channel": {
+                  "enum": [
+                    "int.main",
+                    "IntPreview"
+                  ]
+                },
+                "build": {
+                  "oneOf": [
+                    {
+                      "const": "latest"
+                    },
+                    {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "dropCommit",
+                        "dropId",
+                        "bootstrapperSha256",
+                        "preinstallBuild",
+                        "preinstallSha256"
+                      ],
+                      "properties": {
+                        "dropCommit": {
+                          "type": "string",
+                          "pattern": "^[0-9a-f]{40}$"
+                        },
+                        "dropId": {
+                          "type": "string",
+                          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+                        },
+                        "bootstrapperSha256": {
+                          "$ref": "#/$defs/sha256"
+                        },
+                        "preinstallBuild": {
+                          "type": "string",
+                          "pattern": "^[1-9][0-9]{0,11}$"
+                        },
+                        "preinstallSha256": {
+                          "$ref": "#/$defs/sha256"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            },
             "edition": {
               "enum": [
                 "Enterprise",
@@ -253,6 +343,10 @@
       "type": "string",
       "format": "uuid",
       "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-5][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$"
+    },
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
     },
     "resourceName": {
       "type": "string",

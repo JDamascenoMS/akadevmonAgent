@@ -4,18 +4,70 @@ BeforeAll {
     $script:root = Split-Path -Parent $PSScriptRoot
     Import-Module (Join-Path $script:root 'scripts\AzureDevVm.psm1') -Force
     $script:examplePath = Join-Path $script:root '.agency\azure-dev-vm.example.json'
+    $script:internalExamplePath = Join-Path $script:root '.agency\azure-dev-vm.internal-playwright.example.json'
     $script:installerPath = Join-Path $script:root 'scripts\Install-DeveloperToolchain.ps1'
+    $script:downloaderPath = Join-Path $script:root 'scripts\Get-InternalVisualStudioBuild.ps1'
+    $script:testDropCommit = '388a917efff9133063f280b465c3353c65d837e2'
+    $script:testDropId = 'ef1dc867-4161-a54b-e605-3b8a94809892'
+    $script:testDropBase = "https://vsdrop.microsoft.com/file/v1/Products/DevDiv/VS/$($script:testDropCommit)/$($script:testDropId);x86ret/enu"
+    $script:testToken = 'eyJ0eXAiOiJKV1QifQ.eyJhdWQiOiJ0ZXN0In0.c2lnbmF0dXJlLXZhbHVl'
 
     function New-TestConfigFile {
         param(
             [Parameter(Mandatory)][string] $Name,
-            [Parameter(Mandatory)][scriptblock] $Mutate
+            [Parameter(Mandatory)][scriptblock] $Mutate,
+            [string] $BasePath = $script:examplePath
         )
-        $config = Get-Content -LiteralPath $script:examplePath -Raw | ConvertFrom-Json
+        $config = Get-Content -LiteralPath $BasePath -Raw | ConvertFrom-Json
         & $Mutate $config
         $path = Join-Path $TestDrive $Name
         $config | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $path
         return $path
+    }
+
+    function New-PinnedBuild {
+        [pscustomobject]@{
+            dropCommit         = $script:testDropCommit
+            dropId             = $script:testDropId
+            bootstrapperSha256 = 'b' * 64
+            preinstallBuild    = '16035525'
+            preinstallSha256   = 'c' * 64
+        }
+    }
+
+    function New-ResolvedBuild {
+        param(
+            [string] $DropId = $script:testDropId,
+            [bool] $Verified = $true
+        )
+        [pscustomobject]@{
+            majorVersion       = 18
+            channel            = 'int.main'
+            edition            = 'Enterprise'
+            dropCommit         = $script:testDropCommit
+            dropId             = $DropId
+            bootstrapperSha256 = 'b' * 64
+            preinstallBuild    = '16035525'
+            preinstallSha256   = 'c' * 64
+            verified           = $Verified
+        }
+    }
+
+    function Invoke-WindowsPowerShellScript {
+        param(
+            [Parameter(Mandatory)][string] $Path,
+            [Parameter(Mandatory)][hashtable] $Parameters,
+            [Parameter(Mandatory)][string] $ProgramData
+        )
+        $json = ($Parameters | ConvertTo-Json -Compress).Replace("'", "''")
+        $probe = @"
+`$env:ProgramData = '$ProgramData'
+`$parameters = @{}
+('$json' | ConvertFrom-Json).PSObject.Properties | ForEach-Object { `$parameters[`$_.Name] = [string] `$_.Value }
+try { & '$Path' @parameters | Out-Null; 'completed' } catch { `$_.Exception.Message }
+"@
+        $encoded = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($probe))
+        return (powershell.exe -NoProfile -NonInteractive -EncodedCommand $encoded) -join "`n"
     }
 
     function Get-ScriptFunctionText {
@@ -426,5 +478,632 @@ New-Item -ItemType Junction -Path `$junction -Target (Join-Path `$parent 'target
         $result.Protected | Should -BeTrue
         $result.Sids | Should -Be @('S-1-5-18', 'S-1-5-32-544')
         $result.JunctionError | Should -Match 'not a plain directory'
+    } -Skip:(-not $IsWindows)
+
+    It 'verifies an internal bootstrapper by its approved hash before running it' {
+        $copy = $installer.IndexOf('Copy-Item -LiteralPath $stagedBootstrapper -Destination $bootstrapperPath')
+        $verify = $installer.IndexOf('Assert-FileSha256 -Path $bootstrapperPath -ExpectedSha256 $BootstrapperSha256')
+        $run = $installer.IndexOf('Start-Process -FilePath $bootstrapperPath')
+        $copy | Should -BeGreaterThan 0
+        $copy | Should -BeLessThan $verify
+        $verify | Should -BeLessThan $run
+    }
+
+    It 'installs the approved drop but keeps the channel for updates' {
+        $installer | Should -Match ([regex]::Escape("@('--channelUri', `$updateChannel, '--installChannelUri', `$channelManifest)"))
+        $installer | Should -Match ([regex]::Escape('$updateChannel = "https://aka.ms/vs/$InternalMajorVersion/$($InternalChannel.ToLowerInvariant())/channel"'))
+    }
+
+    It 'rejects <Case> before changing the VM' -ForEach @(
+        @{ Case = 'internal build parameters for the public source'; Source = 'public'; Channel = 'int.main'; Expected = '*require VisualStudioSource internal*' }
+        @{ Case = 'an unknown source'; Source = 'Internal'; Channel = 'int.main'; Expected = "*Unsupported Visual Studio source 'Internal'*" }
+        @{ Case = 'an unknown internal channel'; Source = 'internal'; Channel = 'main'; Expected = "*Unsupported InternalChannel 'main'*" }
+    ) {
+        $programData = Join-Path $TestDrive ('programdata-' + [Guid]::NewGuid().ToString('n'))
+        New-Item -ItemType Directory -Path $programData | Out-Null
+        $message = Invoke-WindowsPowerShellScript -Path $script:installerPath -ProgramData $programData -Parameters @{
+            VisualStudioEdition   = 'Enterprise'
+            VisualStudioWorkloads = 'Microsoft.VisualStudio.Workload.ManagedDesktop'
+            IncludeRecommended    = 'True'
+            AdminUsername         = 'vmbootstrap'
+            VisualStudioSource    = $Source
+            InternalMajorVersion  = '18'
+            InternalChannel       = $Channel
+            DropCommit            = $script:testDropCommit
+            DropId                = $script:testDropId
+            BootstrapperSha256    = 'b' * 64
+        }
+        $message | Should -BeLike $Expected
+        @(Get-ChildItem -LiteralPath $programData -Force).Count | Should -Be 0
+    } -Skip:(-not $IsWindows)
+}
+
+Describe 'Internal Visual Studio configuration' {
+    BeforeAll {
+        $script:pinnedConfigPath = New-TestConfigFile -Name 'pinned.json' -BasePath $script:internalExamplePath -Mutate {
+            param($c) $c.toolchain.visualStudio.internal.build = New-PinnedBuild
+        }
+    }
+
+    It 'accepts the checked-in internal example' {
+        $config = Assert-Config -ConfigPath $script:internalExamplePath
+        $config.toolchain.visualStudio.source | Should -BeExactly 'internal'
+        $config.toolchain.visualStudio.internal.build | Should -BeExactly 'latest'
+    }
+
+    It 'accepts a pinned build' {
+        (Assert-Config -ConfigPath $script:pinnedConfigPath).toolchain.visualStudio.internal.build.dropId |
+            Should -BeExactly $script:testDropId
+    }
+
+    It 'requires internal build settings only for the internal source' {
+        $missing = New-TestConfigFile -Name 'internal-missing.json' -BasePath $script:internalExamplePath -Mutate {
+            param($c) $c.toolchain.visualStudio.PSObject.Properties.Remove('internal')
+        }
+        { Assert-Config -ConfigPath $missing } | Should -Throw
+        $unexpected = New-TestConfigFile -Name 'public-with-internal.json' -BasePath $script:internalExamplePath -Mutate {
+            param($c) $c.toolchain.visualStudio.source = 'public'
+        }
+        { Assert-Config -ConfigPath $unexpected } | Should -Throw
+    }
+
+    It 'rejects <Case>' -ForEach @(
+        @{ Case = 'an unknown channel'; Mutate = { param($c) $c.toolchain.visualStudio.internal.channel = 'main' } }
+        @{ Case = 'a channel in the wrong case'; Mutate = { param($c) $c.toolchain.visualStudio.internal.channel = 'intpreview' } }
+        @{ Case = 'an unsupported major version'; Mutate = { param($c) $c.toolchain.visualStudio.internal.majorVersion = 16 } }
+        @{ Case = 'an uppercase drop commit'; Mutate = { param($c) $c.toolchain.visualStudio.internal.build.dropCommit = 'A' * 40 } }
+        @{ Case = 'a truncated hash'; Mutate = { param($c) $c.toolchain.visualStudio.internal.build.bootstrapperSha256 = 'b' * 63 } }
+        @{ Case = 'a download URL'; Mutate = { param($c) $c.toolchain.visualStudio.internal.build | Add-Member -NotePropertyName url -NotePropertyValue 'https://example.com/vs.exe' } }
+        @{ Case = 'another build keyword'; Mutate = { param($c) $c.toolchain.visualStudio.internal.build = 'newest' } }
+    ) {
+        $path = New-TestConfigFile -Name 'invalid-internal.json' -BasePath $script:pinnedConfigPath -Mutate $Mutate
+        { Assert-Config -ConfigPath $path } | Should -Throw
+    }
+}
+
+Describe 'Internal Visual Studio build resolution' {
+    BeforeAll {
+        $script:internalConfig = Assert-Config -ConfigPath $script:internalExamplePath
+        $script:pinnedConfig = Assert-Config -ConfigPath (
+            New-TestConfigFile -Name 'pinned-resolve.json' -BasePath $script:internalExamplePath -Mutate {
+                param($c) $c.toolchain.visualStudio.internal.build = New-PinnedBuild
+            }
+        )
+    }
+
+    BeforeEach {
+        Mock -ModuleName AzureDevVm Get-HttpRedirectLocation {
+            switch ($Uri) {
+                'https://aka.ms/vs/18/int.main/channel' {
+                    return "$($script:testDropBase)/VisualStudio.18.int.main.Manifest/VisualStudio.18.int.main.chman"
+                }
+                'https://aka.ms/vspreinstall' {
+                    return 'https://vsdrop.microsoft.com/file/v1/Products/DevDiv/Preinstall/main/16035525;Preinstall.exe'
+                }
+                default { throw "Unexpected redirect lookup for '$Uri'." }
+            }
+        }
+        Mock -ModuleName AzureDevVm Get-EntraAccessToken {
+            & (Get-Module AzureDevVm) { param($Token) Register-RuntimeSecret -Secret $Token } $script:testToken
+            return $script:testToken
+        }
+        Mock -ModuleName AzureDevVm Get-RemoteFileSha256 {
+            if ($Uri -like '*;Preinstall.exe') { return 'c' * 64 }
+            return 'b' * 64
+        }
+        Mock -ModuleName AzureDevVm Test-RemoteFileAvailable { }
+    }
+
+    AfterEach {
+        & (Get-Module AzureDevVm) { $script:RuntimeSecrets.Clear() }
+    }
+
+    It 'returns nothing for the public source' {
+        Resolve-VisualStudioBuild -Config (Assert-Config -ConfigPath $script:examplePath) | Should -BeNullOrEmpty
+        Should -Invoke -ModuleName AzureDevVm Get-EntraAccessToken -Times 0 -Exactly
+    }
+
+    It 'resolves latest from the channel link and takes the bootstrapper from the same drop' {
+        $build = Resolve-VisualStudioBuild -Config $script:internalConfig
+        $build.dropCommit | Should -BeExactly $script:testDropCommit
+        $build.dropId | Should -BeExactly $script:testDropId
+        $build.bootstrapperUri | Should -BeExactly "$($script:testDropBase)/VisualStudio.18.int.main.Bootstrappers.Enterprise/vs_Enterprise.exe"
+        $build.preinstallBuild | Should -BeExactly '16035525'
+        $build.bootstrapperSha256 | Should -BeExactly ('b' * 64)
+        $build.preinstallSha256 | Should -BeExactly ('c' * 64)
+        $build.verified | Should -BeTrue
+        Should -Invoke -ModuleName AzureDevVm Get-HttpRedirectLocation -Times 2 -Exactly
+        Should -Invoke -ModuleName AzureDevVm Get-RemoteFileSha256 -Times 2 -Exactly -ParameterFilter { $AccessToken -ceq $script:testToken }
+        Should -Invoke -ModuleName AzureDevVm Test-RemoteFileAvailable -Times 1 -Exactly -ParameterFilter { $Uri -like '*/VisualStudio.18.int.main.chman' }
+        ($build | ConvertTo-Json) | Should -Not -Match ([regex]::Escape($script:testToken))
+        (& (Get-Module AzureDevVm) { $script:RuntimeSecrets.Count }) | Should -Be 0
+    }
+
+    It 'never resolves latest offline' {
+        { Resolve-VisualStudioBuild -Config $script:internalConfig -Offline } | Should -Throw '*only be resolved online*'
+        Should -Invoke -ModuleName AzureDevVm Get-HttpRedirectLocation -Times 0 -Exactly
+    }
+
+    It 'uses a pinned build offline without network access or tokens' {
+        $build = Resolve-VisualStudioBuild -Config $script:pinnedConfig -Offline
+        $build.dropId | Should -BeExactly $script:testDropId
+        $build.verified | Should -BeFalse
+        Should -Invoke -ModuleName AzureDevVm Get-HttpRedirectLocation -Times 0 -Exactly
+        Should -Invoke -ModuleName AzureDevVm Get-EntraAccessToken -Times 0 -Exactly
+    }
+
+    It 'verifies a pinned build online without following aka.ms' {
+        (Resolve-VisualStudioBuild -Config $script:pinnedConfig).verified | Should -BeTrue
+        Should -Invoke -ModuleName AzureDevVm Get-HttpRedirectLocation -Times 0 -Exactly
+        Should -Invoke -ModuleName AzureDevVm Get-RemoteFileSha256 -Times 2 -Exactly
+    }
+
+    It 'rejects a pinned build whose files changed on vsdrop' {
+        Mock -ModuleName AzureDevVm Get-RemoteFileSha256 { 'd' * 64 }
+        { Resolve-VisualStudioBuild -Config $script:pinnedConfig } | Should -Throw '*pinned bootstrapperSha256 does not match*'
+    }
+
+    It 'redacts and forgets the token when verification fails' {
+        Mock -ModuleName AzureDevVm Get-RemoteFileSha256 { throw "server echoed $($script:testToken)" }
+        $message = try { Resolve-VisualStudioBuild -Config $script:internalConfig } catch { $_.Exception.Message }
+        $message | Should -Match 'Unable to verify internal Visual Studio build 18 int\.main'
+        $message | Should -Match 'server echoed \[REDACTED\]'
+        $message | Should -Not -Match ([regex]::Escape($script:testToken))
+        (& (Get-Module AzureDevVm) { $script:RuntimeSecrets.Count }) | Should -Be 0
+    }
+
+    It 'accepts only the vsdrop location of the configured product' {
+        InModuleScope AzureDevVm -Parameters @{ Base = $script:testDropBase; DropId = $script:testDropId } {
+            param($Base, $DropId)
+            $good = "$Base/VisualStudio.18.int.main.Manifest/VisualStudio.18.int.main.chman"
+            (ConvertFrom-VsDropUri -Kind ChannelManifest -Uri $good -MajorVersion 18 -Channel int.main -Edition Enterprise).DropId |
+                Should -BeExactly $DropId
+            foreach ($bad in @(
+                "$Base/VisualStudio.18.IntPreview.Manifest/VisualStudio.18.IntPreview.chman",
+                "$Base/VisualStudio.17.int.main.Manifest/VisualStudio.17.int.main.chman",
+                ($good -creplace 'int\.main', 'Int.Main'),
+                ($good -creplace '^https://vsdrop\.microsoft\.com', 'https://vsdrop.microsoft.com.example.net'),
+                ($good -creplace '^https', 'http'),
+                "$good`?sig=1",
+                $good.ToUpperInvariant()
+            )) {
+                { ConvertFrom-VsDropUri -Kind ChannelManifest -Uri $bad -MajorVersion 18 -Channel int.main -Edition Enterprise } |
+                    Should -Throw
+            }
+            (ConvertFrom-VsDropUri -Kind Preinstall -Uri 'https://vsdrop.microsoft.com/file/v1/Products/DevDiv/Preinstall/main/16035525;Preinstall.exe').PreinstallBuild |
+                Should -BeExactly '16035525'
+            { ConvertFrom-VsDropUri -Kind Preinstall -Uri 'https://vsdrop.microsoft.com/file/v1/Products/DevDiv/Preinstall/main/0;Preinstall.exe' } |
+                Should -Throw
+        }
+    }
+}
+
+Describe 'vsdrop requests' {
+    BeforeAll {
+        $script:fakeHandlerType = . ([scriptblock]::Create(@'
+class AgencyFakeHttpHandler : System.Net.Http.HttpMessageHandler {
+    [System.Collections.Generic.List[object]] $Seen = [System.Collections.Generic.List[object]]::new()
+    [hashtable] $Routes
+
+    AgencyFakeHttpHandler([hashtable] $routes) {
+        $this.Routes = $routes
+    }
+
+    [System.Net.Http.HttpResponseMessage] Send([System.Net.Http.HttpRequestMessage] $request, [System.Threading.CancellationToken] $cancellationToken) {
+        $authorization = ''
+        if ($request.Headers.Authorization) {
+            $authorization = $request.Headers.Authorization.ToString()
+        }
+        $this.Seen.Add([pscustomobject]@{ Uri = $request.RequestUri.AbsoluteUri; Authorization = $authorization })
+        $route = $this.Routes[$request.RequestUri.AbsoluteUri]
+        if (-not $route) {
+            return [System.Net.Http.HttpResponseMessage]::new([System.Net.HttpStatusCode]::NotFound)
+        }
+        $response = [System.Net.Http.HttpResponseMessage]::new([System.Net.HttpStatusCode] $route.Status)
+        if ($route.Location) {
+            $response.Headers.Location = [Uri]::new($route.Location, [UriKind]::RelativeOrAbsolute)
+        }
+        if ($null -ne $route.Body) {
+            $response.Content = [System.Net.Http.ByteArrayContent]::new([System.Text.Encoding]::UTF8.GetBytes($route.Body))
+        }
+        return $response
+    }
+
+    [System.Threading.Tasks.Task[System.Net.Http.HttpResponseMessage]] SendAsync([System.Net.Http.HttpRequestMessage] $request, [System.Threading.CancellationToken] $cancellationToken) {
+        return [System.Threading.Tasks.Task]::FromResult($this.Send($request, $cancellationToken))
+    }
+}
+[AgencyFakeHttpHandler]
+'@))
+    }
+
+    BeforeEach {
+        $script:fakeHandler = $null
+        Mock -ModuleName AzureDevVm New-VsDropHttpClient { [System.Net.Http.HttpClient]::new($script:fakeHandler) }
+    }
+
+    It 'sends the token to vsdrop but not to the locations it redirects to' {
+        $script:fakeHandler = $script:fakeHandlerType::new(@{
+            'https://vsdrop.microsoft.com/file/a;b.exe'             = @{ Status = 302; Location = '/file/moved' }
+            'https://vsdrop.microsoft.com/file/moved'               = @{ Status = 307; Location = 'https://dropstore.blob.core.windows.net/c?sig=abc' }
+            'https://dropstore.blob.core.windows.net/c?sig=abc'     = @{ Status = 200; Body = 'payload' }
+        })
+        $hash = InModuleScope AzureDevVm -Parameters @{ Token = $script:testToken } {
+            param($Token)
+            Get-RemoteFileSha256 -Uri 'https://vsdrop.microsoft.com/file/a;b.exe' -AccessToken $Token
+        }
+        $expected = [Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData([System.Text.Encoding]::UTF8.GetBytes('payload'))).ToLowerInvariant()
+        $hash | Should -BeExactly $expected
+        $script:fakeHandler.Seen.Uri | Should -Be @(
+            'https://vsdrop.microsoft.com/file/a;b.exe',
+            'https://vsdrop.microsoft.com/file/moved',
+            'https://dropstore.blob.core.windows.net/c?sig=abc'
+        )
+        $script:fakeHandler.Seen.Authorization | Should -Be @("Bearer $($script:testToken)", "Bearer $($script:testToken)", '')
+    }
+
+    It 'refuses redirects to non-HTTPS locations' {
+        $script:fakeHandler = $script:fakeHandlerType::new(@{
+            'https://vsdrop.microsoft.com/file/a' = @{ Status = 302; Location = 'http://vsdrop.microsoft.com/file/a' }
+        })
+        { InModuleScope AzureDevVm { Test-RemoteFileAvailable -Uri 'https://vsdrop.microsoft.com/file/a' -AccessToken 'a.b.c' } } |
+            Should -Throw '*non-HTTPS*'
+        $script:fakeHandler.Seen.Count | Should -Be 1
+    }
+
+    It 'stops following redirect loops' {
+        $script:fakeHandler = $script:fakeHandlerType::new(@{
+            'https://vsdrop.microsoft.com/file/loop' = @{ Status = 302; Location = 'https://vsdrop.microsoft.com/file/loop' }
+        })
+        { InModuleScope AzureDevVm { Test-RemoteFileAvailable -Uri 'https://vsdrop.microsoft.com/file/loop' -AccessToken 'a.b.c' } } |
+            Should -Throw '*Too many redirects*'
+    }
+
+    It 'explains rejected tokens without showing query strings' -ForEach @(
+        @{ Status = 401; Expected = '*rejected the access token*az login --tenant 72f988bf-86f1-41af-91ab-2d7cd011db47*' }
+        @{ Status = 403; Expected = '*may not read*' }
+    ) {
+        $script:fakeHandler = $script:fakeHandlerType::new(@{
+            'https://vsdrop.microsoft.com/file/a?sig=hidden' = @{ Status = $Status }
+        })
+        $message = try {
+            InModuleScope AzureDevVm { Test-RemoteFileAvailable -Uri 'https://vsdrop.microsoft.com/file/a?sig=hidden' -AccessToken 'a.b.c' }
+        }
+        catch {
+            $_.Exception.Message
+        }
+        $message | Should -BeLike $Expected
+        $message | Should -Not -Match 'sig=hidden'
+    }
+
+    It 'refuses files larger than the download limit' {
+        $script:fakeHandler = $script:fakeHandlerType::new(@{
+            'https://vsdrop.microsoft.com/file/big' = @{ Status = 200; Body = 'larger than four bytes' }
+        })
+        InModuleScope AzureDevVm {
+            $limit = $script:MaxRemoteFileBytes
+            try {
+                $script:MaxRemoteFileBytes = 4
+                { Get-RemoteFileSha256 -Uri 'https://vsdrop.microsoft.com/file/big' -AccessToken 'a.b.c' } | Should -Throw '*larger than*'
+            }
+            finally {
+                $script:MaxRemoteFileBytes = $limit
+            }
+        }
+    }
+
+    It 'treats only vsdrop itself as a token audience: <Uri>' -ForEach @(
+        @{ Uri = 'https://vsdrop.microsoft.com/file/a'; Expected = $true }
+        @{ Uri = 'http://vsdrop.microsoft.com/file/a'; Expected = $false }
+        @{ Uri = 'https://vsdrop.microsoft.com:8443/file/a'; Expected = $false }
+        @{ Uri = 'https://user@vsdrop.microsoft.com/file/a'; Expected = $false }
+        @{ Uri = 'https://vsdrop.microsoft.com.example.net/file/a'; Expected = $false }
+        @{ Uri = 'https://dropstore.blob.core.windows.net/c'; Expected = $false }
+    ) {
+        InModuleScope AzureDevVm -Parameters @{ Uri = $Uri } { param($Uri) Test-VsDropAuthorizationTarget -Uri $Uri } |
+            Should -Be $Expected
+        $vsDropHost = 'vsdrop.microsoft.com'
+        . ([scriptblock]::Create((Get-ScriptFunctionText -Path $script:downloaderPath -Name 'Test-VsDropAuthorizationTarget')))
+        Test-VsDropAuthorizationTarget -Uri $Uri | Should -Be $Expected
+    }
+}
+
+Describe 'Microsoft Entra access tokens' {
+    BeforeEach {
+        $script:tokenResponse = @{
+            accessToken = $script:testToken
+            expires_on  = [DateTimeOffset]::UtcNow.AddHours(1).ToUnixTimeSeconds()
+            tokenType   = 'Bearer'
+        }
+        Mock -ModuleName AzureDevVm Invoke-AzCommand { $script:tokenResponse | ConvertTo-Json }
+    }
+
+    AfterEach {
+        & (Get-Module AzureDevVm) { $script:RuntimeSecrets.Clear() }
+    }
+
+    It 'requests a vsdrop token for the Microsoft tenant and registers it for redaction' {
+        $token = InModuleScope AzureDevVm { Get-EntraAccessToken -Resource $script:VsDropResource -TenantId $script:MicrosoftTenantId }
+        $token | Should -BeExactly $script:testToken
+        Should -Invoke -ModuleName AzureDevVm Invoke-AzCommand -Times 1 -Exactly -ParameterFilter {
+            ($Arguments -join ' ') -ceq 'account get-access-token --resource https://microsoft.onmicrosoft.com/c7d9c532-1caa-435b-b505-59ee3c539f04 --tenant 72f988bf-86f1-41af-91ab-2d7cd011db47 --output json --only-show-errors'
+        }
+        (& (Get-Module AzureDevVm) { $script:RuntimeSecrets.ToArray() }) | Should -Contain $script:testToken
+    }
+
+    It 'refuses resources and tenants that are not allowlisted' {
+        { InModuleScope AzureDevVm { Get-EntraAccessToken -Resource 'https://management.azure.com/' -TenantId $script:MicrosoftTenantId } } |
+            Should -Throw '*allowlisted*'
+        { InModuleScope AzureDevVm { Get-EntraAccessToken -Resource $script:VsDropResource -TenantId '11111111-1111-4111-8111-111111111111' } } |
+            Should -Throw '*allowlisted*'
+        Should -Invoke -ModuleName AzureDevVm Invoke-AzCommand -Times 0 -Exactly
+    }
+
+    It 'explains when Azure CLI is not consented for vsdrop' {
+        Mock -ModuleName AzureDevVm Invoke-AzCommand { throw 'AADSTS65001: The user or administrator has not consented to use the application.' }
+        { InModuleScope AzureDevVm { Get-EntraAccessToken -Resource $script:VsDropResource -TenantId $script:MicrosoftTenantId } } |
+            Should -Throw '*AADSTS65001*Internal Visual Studio builds*README.md*'
+    }
+
+    It 'asks for a fresh sign-in when Azure CLI needs interaction' {
+        Mock -ModuleName AzureDevVm Invoke-AzCommand { throw 'AADSTS50076: Due to a configuration change you must use multi-factor authentication.' }
+        { InModuleScope AzureDevVm { Get-EntraAccessToken -Resource $script:VsDropResource -TenantId $script:MicrosoftTenantId } } |
+            Should -Throw '*az login --tenant 72f988bf-86f1-41af-91ab-2d7cd011db47 --scope https://microsoft.onmicrosoft.com/c7d9c532-1caa-435b-b505-59ee3c539f04/.default*'
+    }
+
+    It 'rejects malformed tokens without echoing them' {
+        $script:tokenResponse.accessToken = 'not a token value'
+        $message = try {
+            InModuleScope AzureDevVm { Get-EntraAccessToken -Resource $script:VsDropResource -TenantId $script:MicrosoftTenantId }
+        }
+        catch {
+            $_.Exception.Message
+        }
+        $message | Should -Match 'unexpected format'
+        $message | Should -Not -Match 'not a token value'
+    }
+
+    It 'rejects tokens that are about to expire and forgets them' {
+        $script:tokenResponse.expires_on = [DateTimeOffset]::UtcNow.AddMinutes(1).ToUnixTimeSeconds()
+        { InModuleScope AzureDevVm { Get-EntraAccessToken -Resource $script:VsDropResource -TenantId $script:MicrosoftTenantId } } |
+            Should -Throw '*less than five minutes*'
+        (& (Get-Module AzureDevVm) { $script:RuntimeSecrets.ToArray() }) | Should -Not -Contain $script:testToken
+    }
+}
+
+Describe 'Internal Visual Studio plan' {
+    BeforeEach {
+        $config = Assert-Config -ConfigPath $script:internalExamplePath
+        $plan = New-AzureDevVmPlan -Config $config -VisualStudioBuild (New-ResolvedBuild)
+    }
+
+    It 'downloads and verifies the build before installing it' {
+        $steps = @($plan.commands.step)
+        $download = [Array]::IndexOf($steps, 'Download the internal Visual Studio build')
+        $download | Should -BeGreaterThan 0
+        $download | Should -BeLessThan ([Array]::IndexOf($steps, 'Install the approved developer toolchain'))
+        $plan.artifacts.path | Should -Be @('scripts/Get-InternalVisualStudioBuild.ps1', 'scripts/Install-DeveloperToolchain.ps1')
+
+        $arguments = $plan.commands[$download].arguments
+        $arguments[[Array]::IndexOf($arguments, '--script') + 1] |
+            Should -BeExactly '__AGENCY_ARTIFACT__:scripts/Get-InternalVisualStudioBuild.ps1'
+        $arguments | Should -Contain 'Channel=int.main'
+        $arguments | Should -Contain "DropId=$($script:testDropId)"
+        $arguments | Should -Contain ('BootstrapperSha256=' + 'b' * 64)
+        $arguments | Should -Contain ('PreinstallSha256=' + 'c' * 64)
+
+        $install = $plan.commands | Where-Object step -eq 'Install the approved developer toolchain'
+        $install.arguments | Should -Contain 'VisualStudioSource=internal'
+        $install.arguments | Should -Contain "DropCommit=$($script:testDropCommit)"
+        $install.arguments | Should -Contain ('BootstrapperSha256=' + 'b' * 64)
+    }
+
+    It 'passes the access token only as a declared protected parameter' {
+        $download = $plan.commands | Where-Object step -eq 'Download the internal Visual Studio build'
+        $download.arguments[[Array]::IndexOf($download.arguments, '--protected-parameters') + 1] |
+            Should -BeExactly 'AccessToken=__AGENCY_SECRET__:vsdrop-token'
+        $download.command | Should -Match 'AccessToken=@<runtime-secret:vsdrop-token>'
+        @($plan.commands | ForEach-Object { $_.arguments } | Where-Object { $_ -like '*AccessToken*' }).Count | Should -Be 1
+        $secret = $plan.secrets | Where-Object name -eq 'vsdrop-token'
+        $secret.kind | Should -Be 'entraAccessToken'
+        $secret.resource | Should -Be 'https://microsoft.onmicrosoft.com/c7d9c532-1caa-435b-b505-59ee3c539f04'
+        $secret.tenantId | Should -Be '72f988bf-86f1-41af-91ab-2d7cd011db47'
+    }
+
+    It 'binds the resolved build, not whether it was verified, into the approval hash' {
+        (New-AzureDevVmPlan -Config $config -VisualStudioBuild (New-ResolvedBuild -DropId '00000000-0000-0000-0000-000000000000')).planHash |
+            Should -Not -Be $plan.planHash
+        (New-AzureDevVmPlan -Config $config -VisualStudioBuild (New-ResolvedBuild -Verified $false)).planHash |
+            Should -Be $plan.planHash
+    }
+
+    It 'requires a resolved build that matches the configuration' {
+        { New-AzureDevVmPlan -Config $config } | Should -Throw '*Resolve-VisualStudioBuild*'
+        $other = New-ResolvedBuild
+        $other.channel = 'IntPreview'
+        { New-AzureDevVmPlan -Config $config -VisualStudioBuild $other } | Should -Throw '*does not match*'
+        $public = Assert-Config -ConfigPath $script:examplePath
+        { New-AzureDevVmPlan -Config $public -VisualStudioBuild (New-ResolvedBuild) } | Should -Throw '*public*'
+    }
+
+    It 'rebuilds download locations from validated components' {
+        $bad = New-ResolvedBuild
+        $bad.dropCommit = '../../../Other/Product'
+        { New-AzureDevVmPlan -Config $config -VisualStudioBuild $bad } | Should -Throw
+        $bad = New-ResolvedBuild
+        $bad.preinstallSha256 = 'C' * 64
+        { New-AzureDevVmPlan -Config $config -VisualStudioBuild $bad } | Should -Throw '*preinstallSha256*'
+    }
+
+    It 'warns about unsigned builds, Preinstall.exe, the token and unsupported SDKs' {
+        $warnings = $plan.warnings -join "`n"
+        $warnings | Should -Match 'not Authenticode-signed'
+        $warnings | Should -Match 'Preinstall\.exe build 16035525 runs on the VM as SYSTEM'
+        $warnings | Should -Match 'protected parameter'
+        $warnings | Should -Not -Match 'offline plan'
+        (New-AzureDevVmPlan -Config $config -VisualStudioBuild (New-ResolvedBuild -Verified $false)).warnings -join "`n" |
+            Should -Match 'not checked against vsdrop'
+
+        $config.toolchain.sdkPackages = @('Microsoft.DotNet.SDK.8', 'Microsoft.DotNet.SDK.10')
+        (New-AzureDevVmPlan -Config $config -VisualStudioBuild (New-ResolvedBuild)).warnings -join "`n" |
+            Should -Match 'Microsoft\.DotNet\.SDK\.8 reached end of support on 2026-11-10'
+    }
+}
+
+Describe 'Internal Visual Studio apply' {
+    BeforeEach {
+        $config = Assert-Config -ConfigPath $script:internalExamplePath
+        $plan = New-AzureDevVmPlan -Config $config -VisualStudioBuild (New-ResolvedBuild)
+        $script:calls = [System.Collections.Generic.List[object]]::new()
+        $script:tokenPath = $null
+        $script:sentToken = $null
+        $script:runCommandState = 'Succeeded'
+        $script:runCommandExitCode = 0
+        Mock -ModuleName AzureDevVm Get-EntraAccessToken { $script:testToken }
+        Mock -ModuleName AzureDevVm Invoke-AzCommand {
+            $script:calls.Add([string[]] $Arguments)
+            $tokenArgument = @($Arguments | Where-Object { $_ -like 'AccessToken=@*' })
+            if ($tokenArgument) {
+                $script:tokenPath = $tokenArgument[0].Substring('AccessToken=@'.Length)
+                $script:sentToken = Get-Content -LiteralPath $script:tokenPath -Raw
+            }
+            if (($Arguments[0..2] -join ' ') -eq 'vm run-command show') {
+                return (@{
+                    instanceView = @{
+                        executionState = $script:runCommandState
+                        exitCode       = $script:runCommandExitCode
+                        error          = "vsdrop said $script:sentToken"
+                    }
+                } | ConvertTo-Json -Depth 5)
+            }
+            return ''
+        }
+    }
+
+    It 'sends a fresh token through a private file and removes it afterwards' {
+        Invoke-AzureDevVmPlan -Plan $plan -ExpectedPlanHash $plan.planHash | Out-Null
+        $script:sentToken | Should -BeExactly $script:testToken
+        $script:tokenPath | Should -Not -Exist
+        Should -Invoke -ModuleName AzureDevVm Get-EntraAccessToken -Times 1 -Exactly -ParameterFilter {
+            $Resource -ceq 'https://microsoft.onmicrosoft.com/c7d9c532-1caa-435b-b505-59ee3c539f04' -and
+            $TenantId -ceq '72f988bf-86f1-41af-91ab-2d7cd011db47'
+        }
+        @($script:calls | Where-Object { ($_ -join ' ').Contains($script:testToken) }).Count | Should -Be 0
+    }
+
+    It 'redacts the token from Run Command failures and stops before installing' {
+        $script:runCommandState = 'Failed'
+        $script:runCommandExitCode = 1
+        $message = try {
+            Invoke-AzureDevVmPlan -Plan $plan -ExpectedPlanHash $plan.planHash | Out-Null
+        }
+        catch {
+            $_.Exception.Message
+        }
+        $message | Should -Match "Download the internal Visual Studio build' failed"
+        $message | Should -Match 'vsdrop said \[REDACTED\]'
+        $message | Should -Not -Match ([regex]::Escape($script:testToken))
+        @($script:calls | Where-Object { ($_[0..2] -join ' ') -eq 'vm run-command create' }).Count | Should -Be 1
+        $script:tokenPath | Should -Not -Exist
+    }
+}
+
+Describe 'VM-side internal Visual Studio download' {
+    BeforeAll {
+        $downloader = Get-Content -LiteralPath $script:downloaderPath -Raw
+    }
+
+    It 'builds the same vsdrop locations as the host and the installer' {
+        Get-ScriptFunctionText -Path $script:installerPath -Name 'Get-InternalVisualStudioUri' |
+            Should -BeExactly (Get-ScriptFunctionText -Path $script:downloaderPath -Name 'Get-InternalVisualStudioUri')
+        $cases = foreach ($major in 17, 18) {
+            foreach ($channel in 'int.main', 'IntPreview') {
+                foreach ($edition in 'Enterprise', 'Professional', 'Community') {
+                    [pscustomobject]@{ Major = $major; Channel = $channel; Edition = $edition }
+                }
+            }
+        }
+        $hostUris = InModuleScope AzureDevVm -Parameters @{ Cases = $cases; Commit = $script:testDropCommit; DropId = $script:testDropId } {
+            param($Cases, $Commit, $DropId)
+            foreach ($case in $Cases) {
+                Get-InternalVisualStudioUri -MajorVersion $case.Major -Channel $case.Channel -Edition $case.Edition -DropCommit $Commit -DropId $DropId
+            }
+            Get-PreinstallUri -PreinstallBuild '16035525'
+        }
+        . ([scriptblock]::Create((Get-ScriptFunctionText -Path $script:downloaderPath -Name @('Get-InternalVisualStudioUri', 'Get-PreinstallUri'))))
+        $vmUris = foreach ($case in $cases) {
+            Get-InternalVisualStudioUri -MajorVersion $case.Major -Channel $case.Channel -Edition $case.Edition -DropCommit $script:testDropCommit -DropId $script:testDropId
+        }
+        $vmUris += Get-PreinstallUri -PreinstallBuild '16035525'
+        ($vmUris | ConvertTo-Json) | Should -BeExactly ($hostUris | ConvertTo-Json)
+    }
+
+    It 'shares directory protection and hash checks with the installer' {
+        $names = @('Assert-FileSha256', 'New-ProtectedDirectorySecurity', 'Initialize-ProtectedDirectory', 'New-ProtectedWorkDirectory')
+        Get-ScriptFunctionText -Path $script:downloaderPath -Name $names |
+            Should -BeExactly (Get-ScriptFunctionText -Path $script:installerPath -Name $names)
+    }
+
+    It 'rejects a downloaded file whose hash differs from the approved one' {
+        . ([scriptblock]::Create((Get-ScriptFunctionText -Path $script:downloaderPath -Name 'Assert-FileSha256')))
+        $file = Join-Path $TestDrive 'download.bin'
+        [System.IO.File]::WriteAllText($file, 'payload')
+        $actual = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
+        { Assert-FileSha256 -Path $file -ExpectedSha256 $actual } | Should -Not -Throw
+        { Assert-FileSha256 -Path $file -ExpectedSha256 ('0' * 64) } | Should -Throw '*does not match the approved*'
+    }
+
+    It 'checks hashes and forgets the token before running or staging anything' {
+        $downloadBootstrapper = $downloader.IndexOf('Save-VsDropFile -Uri $uris.Bootstrapper')
+        $clearToken = $downloader.IndexOf('$AccessToken = $null', $downloadBootstrapper)
+        $verifyPreinstall = $downloader.IndexOf('Assert-FileSha256 -Path $preinstallPath')
+        $verifyBootstrapper = $downloader.IndexOf('Assert-FileSha256 -Path $bootstrapperPath')
+        $runPreinstall = $downloader.IndexOf('Invoke-Preinstall -Path $preinstallPath')
+        $stage = $downloader.IndexOf('Move-Item -LiteralPath $bootstrapperPath')
+        $downloadBootstrapper | Should -BeGreaterThan 0
+        $downloadBootstrapper | Should -BeLessThan $clearToken
+        $clearToken | Should -BeLessThan $verifyPreinstall
+        $verifyPreinstall | Should -BeLessThan $runPreinstall
+        $verifyBootstrapper | Should -BeLessThan $runPreinstall
+        $runPreinstall | Should -BeLessThan $stage
+    }
+
+    It 'only sends the token in the vsdrop Authorization header' {
+        ([regex]::Matches($downloader, "Headers\.Add\('Authorization'")).Count | Should -Be 1
+        $downloader | Should -Match "if \(Test-VsDropAuthorizationTarget -Uri \`$current\) \{\s+\`$request\.Headers\.Add\('Authorization', 'Bearer ' \+ \`$AccessToken\)\s+\}"
+        $tokenLines = $downloader -split "`r?`n" | Where-Object { $_ -match '\$AccessToken' }
+        $tokenLines | Where-Object { $_ -match 'Write-|Out-File|Set-Content|Add-Content|Export-|"[^"]*\$AccessToken' } | Should -BeNullOrEmpty
+    }
+
+    It 'stops Preinstall.exe when it does not finish in time' {
+        $downloader | Should -Match '\$preinstallTimeoutMinutes = 30'
+        $downloader | Should -Match '\$preinstallSuccessExitCodes = @\(0, 3010\)'
+        $downloader | Should -Match 'taskkill\.exe" /PID \$process\.Id /T /F'
+    }
+
+    It 'rejects <Case> before changing the VM' -ForEach @(
+        @{ Case = 'a channel in the wrong case'; Name = 'Channel'; Value = 'Int.Main'; Expected = "*Unsupported Channel 'Int.Main'*" }
+        @{ Case = 'an uppercase drop id'; Name = 'DropId'; Value = 'EF1DC867-4161-A54B-E605-3B8A94809892'; Expected = '*Invalid DropId*' }
+        @{ Case = 'a malformed token'; Name = 'AccessToken'; Value = 'secret token value'; Expected = '*not a well-formed access token*' }
+    ) {
+        $programData = Join-Path $TestDrive ('programdata-' + [Guid]::NewGuid().ToString('n'))
+        New-Item -ItemType Directory -Path $programData | Out-Null
+        $parameters = @{
+            MajorVersion       = '18'
+            Channel            = 'int.main'
+            Edition            = 'Enterprise'
+            DropCommit         = $script:testDropCommit
+            DropId             = $script:testDropId
+            BootstrapperSha256 = 'b' * 64
+            PreinstallBuild    = '16035525'
+            PreinstallSha256   = 'c' * 64
+            AccessToken        = $script:testToken
+        }
+        $parameters[$Name] = $Value
+        $message = Invoke-WindowsPowerShellScript -Path $script:downloaderPath -ProgramData $programData -Parameters $parameters
+        $message | Should -BeLike $Expected
+        $message | Should -Not -Match 'secret token value'
+        $message | Should -Not -Match ([regex]::Escape($script:testToken))
+        @(Get-ChildItem -LiteralPath $programData -Force).Count | Should -Be 0
     } -Skip:(-not $IsWindows)
 }

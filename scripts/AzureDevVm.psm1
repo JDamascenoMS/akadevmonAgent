@@ -13,6 +13,18 @@ $script:ReservedAdminNames = @(
     'backup', 'console', 'david', 'guest', 'john', 'owner', 'root', 'server',
     'sql', 'support', 'support_388945a0', 'sys', 'test2', 'test3'
 )
+$script:VsDropHost = 'vsdrop.microsoft.com'
+# vsdrop answers 401 with this resource and tenant in WWW-Authenticate.
+$script:VsDropResource = 'https://microsoft.onmicrosoft.com/c7d9c532-1caa-435b-b505-59ee3c539f04'
+$script:MicrosoftTenantId = '72f988bf-86f1-41af-91ab-2d7cd011db47'
+$script:AllowedTokenResources = @{
+    'https://microsoft.onmicrosoft.com/c7d9c532-1caa-435b-b505-59ee3c539f04' = '72f988bf-86f1-41af-91ab-2d7cd011db47'
+}
+$script:MaxRemoteFileBytes = 512MB
+$script:UnsupportedSdkPackages = [ordered]@{
+    'Microsoft.DotNet.SDK.8' = '2026-11-10'
+    'Microsoft.DotNet.SDK.9' = '2026-11-10'
+}
 
 #region Configuration
 
@@ -325,7 +337,11 @@ function New-AzureDevVmPlan {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)]
-        [pscustomobject] $Config
+        [pscustomobject] $Config,
+
+        # Output of Resolve-VisualStudioBuild; required for internal builds.
+        [AllowNull()]
+        [object] $VisualStudioBuild = $null
     )
 
     $ids = Get-ResourceIds -Config $Config
@@ -333,6 +349,61 @@ function New-AzureDevVmPlan {
     $artifactPaths = [System.Collections.Generic.List[string]]::new()
     $secrets = [System.Collections.Generic.List[object]]::new()
     $warnings = [System.Collections.Generic.List[string]]::new()
+    $bindings = [ordered]@{}
+
+    $visualStudio = $Config.toolchain.visualStudio
+    $visualStudioSource = (Get-PropertyValue $visualStudio 'source') ?? 'public'
+    $build = $null
+    if ($visualStudioSource -eq 'internal') {
+        if (-not $VisualStudioBuild) {
+            throw 'The configuration selects an internal Visual Studio build. Resolve it with Resolve-VisualStudioBuild before planning.'
+        }
+        if ($VisualStudioBuild.majorVersion -ne $visualStudio.internal.majorVersion -or
+            $VisualStudioBuild.channel -cne $visualStudio.internal.channel -or
+            $VisualStudioBuild.edition -cne $visualStudio.edition) {
+            throw 'The resolved Visual Studio build does not match the configured version, channel and edition.'
+        }
+        # URLs are rebuilt from validated components rather than trusted as given.
+        $uris = Get-InternalVisualStudioUri -MajorVersion $VisualStudioBuild.majorVersion `
+            -Channel $VisualStudioBuild.channel -Edition $VisualStudioBuild.edition `
+            -DropCommit $VisualStudioBuild.dropCommit -DropId $VisualStudioBuild.dropId
+        foreach ($hashName in @('bootstrapperSha256', 'preinstallSha256')) {
+            if ([string] $VisualStudioBuild.$hashName -cnotmatch '^[0-9a-f]{64}$') {
+                throw "The resolved Visual Studio build has an invalid $hashName."
+            }
+        }
+        $build = [pscustomobject]@{
+            majorVersion       = [int] $VisualStudioBuild.majorVersion
+            channel            = [string] $VisualStudioBuild.channel
+            edition            = [string] $VisualStudioBuild.edition
+            dropCommit         = [string] $VisualStudioBuild.dropCommit
+            dropId             = [string] $VisualStudioBuild.dropId
+            bootstrapperSha256 = [string] $VisualStudioBuild.bootstrapperSha256
+            preinstallBuild    = [string] $VisualStudioBuild.preinstallBuild
+            preinstallSha256   = [string] $VisualStudioBuild.preinstallSha256
+            bootstrapperUri    = $uris.Bootstrapper
+            channelManifestUri = $uris.ChannelManifest
+            preinstallUri      = Get-PreinstallUri -PreinstallBuild $VisualStudioBuild.preinstallBuild
+        }
+        $bindings['visualStudioBuild'] = $build
+    }
+    elseif ($VisualStudioBuild) {
+        throw 'A resolved Visual Studio build was supplied, but the configuration uses the public Visual Studio source.'
+    }
+
+    foreach ($package in @($Config.toolchain.sdkPackages)) {
+        if ($script:UnsupportedSdkPackages.Contains($package)) {
+            $warnings.Add("$package reached end of support on $($script:UnsupportedSdkPackages[$package]) and no longer receives security updates. Prefer Microsoft.DotNet.SDK.10.")
+        }
+    }
+    if ($build) {
+        $warnings.Add("Internal Visual Studio $($build.majorVersion) $($build.channel) builds are not Authenticode-signed. The bootstrapper and Preinstall.exe are checked against the SHA-256 hashes in this plan; Visual Studio payloads are checked by the installer against the drop's channel manifest.")
+        $warnings.Add("Preinstall.exe build $($build.preinstallBuild) runs on the VM as SYSTEM with no arguments. This tool does not know or limit what it changes.")
+        $warnings.Add('Apply sends a Microsoft Entra access token for vsdrop, issued to your Azure CLI account and valid for about 60-90 minutes, to the VM as a Run Command protected parameter. It is kept in memory and the Run Command is deleted afterwards, but VM administrators could read it while the download step runs.')
+        if (-not $VisualStudioBuild.verified) {
+            $warnings.Add('The pinned internal Visual Studio build was not checked against vsdrop in this offline plan. Apply verifies its hashes before changing anything.')
+        }
+    }
 
     $secrets.Add([pscustomobject]@{ name = 'admin-password'; kind = 'generatedPassword' })
 
@@ -413,15 +484,49 @@ function New-AzureDevVmPlan {
         '--only-show-errors'
     )))
 
-    $visualStudio = $Config.toolchain.visualStudio
     $installParameters = @(
         "SdkPackages=$($Config.toolchain.sdkPackages -join ',')",
         "VisualStudioEdition=$($visualStudio.edition)",
         "VisualStudioWorkloads=$($visualStudio.workloads -join ',')",
         "VisualStudioComponents=$($visualStudio.components -join ',')",
         "IncludeRecommended=$([string]($visualStudio.includeRecommended ?? $true))",
-        "AdminUsername=$($Config.vm.adminUsername)"
+        "AdminUsername=$($Config.vm.adminUsername)",
+        "VisualStudioSource=$visualStudioSource"
     )
+
+    if ($build) {
+        $secrets.Add([pscustomobject]@{
+            name     = 'vsdrop-token'
+            kind     = 'entraAccessToken'
+            resource = $script:VsDropResource
+            tenantId = $script:MicrosoftTenantId
+        })
+        $artifactPaths.Add('scripts/Get-InternalVisualStudioBuild.ps1')
+        $commands.Add((New-RunCommandPlanEntry -Config $Config `
+            -Step 'Download the internal Visual Studio build' `
+            -RunCommandName 'agency-get-internal-vs' `
+            -ArtifactPath 'scripts/Get-InternalVisualStudioBuild.ps1' `
+            -Parameters @(
+                "MajorVersion=$($build.majorVersion)",
+                "Channel=$($build.channel)",
+                "Edition=$($build.edition)",
+                "DropCommit=$($build.dropCommit)",
+                "DropId=$($build.dropId)",
+                "BootstrapperSha256=$($build.bootstrapperSha256)",
+                "PreinstallBuild=$($build.preinstallBuild)",
+                "PreinstallSha256=$($build.preinstallSha256)"
+            ) `
+            -ProtectedParameters @("AccessToken=$($script:SecretPrefix)vsdrop-token") `
+            -TimeoutSeconds 3600))
+        $installParameters += @(
+            "InternalMajorVersion=$($build.majorVersion)",
+            "InternalChannel=$($build.channel)",
+            "DropCommit=$($build.dropCommit)",
+            "DropId=$($build.dropId)",
+            "BootstrapperSha256=$($build.bootstrapperSha256)"
+        )
+    }
+
     $artifactPaths.Add('scripts/Install-DeveloperToolchain.ps1')
     $commands.Add((New-RunCommandPlanEntry -Config $Config `
         -Step 'Install the approved developer toolchain' `
@@ -435,7 +540,8 @@ function New-AzureDevVmPlan {
         -Commands $commands `
         -ArtifactPaths $artifactPaths.ToArray() `
         -Secrets $secrets.ToArray() `
-        -Warnings $warnings.ToArray()
+        -Warnings $warnings.ToArray() `
+        -Bindings $bindings
 }
 
 #endregion
@@ -481,6 +587,14 @@ function Register-RuntimeSecret {
     }
     if (-not $script:RuntimeSecrets.Contains($Secret)) {
         $script:RuntimeSecrets.Add($Secret)
+    }
+}
+
+function Unregister-RuntimeSecret {
+    param([AllowNull()][AllowEmptyString()][string] $Secret)
+
+    if (-not [string]::IsNullOrEmpty($Secret)) {
+        $null = $script:RuntimeSecrets.Remove($Secret)
     }
 }
 
@@ -721,6 +835,378 @@ function Invoke-AzurePreflight {
 
 #endregion
 
+#region Internal Visual Studio builds
+
+function Get-InternalVisualStudioUri {
+    param(
+        [Parameter(Mandatory)][ValidateSet(17, 18)][int] $MajorVersion,
+        [Parameter(Mandatory)][ValidateSet('int.main', 'IntPreview', IgnoreCase = $false)][string] $Channel,
+        [Parameter(Mandatory)][ValidateSet('Enterprise', 'Professional', 'Community', IgnoreCase = $false)][string] $Edition,
+        [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{40}$', Options = 'None')][string] $DropCommit,
+        [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$', Options = 'None')][string] $DropId
+    )
+
+    $drop = "https://$($script:VsDropHost)/file/v1/Products/DevDiv/VS/$DropCommit/$DropId;x86ret/enu"
+    $product = "VisualStudio.$MajorVersion.$Channel"
+    [pscustomobject]@{
+        Bootstrapper    = "$drop/$product.Bootstrappers.$Edition/vs_$Edition.exe"
+        ChannelManifest = "$drop/$product.Manifest/$product.chman"
+    }
+}
+
+function Get-PreinstallUri {
+    param([Parameter(Mandatory)][ValidatePattern('^[1-9][0-9]{0,11}$', Options = 'None')][string] $PreinstallBuild)
+
+    return "https://$($script:VsDropHost)/file/v1/Products/DevDiv/Preinstall/main/$PreinstallBuild;Preinstall.exe"
+}
+
+function Get-InternalVisualStudioAkaUri {
+    param(
+        [Parameter(Mandatory)][int] $MajorVersion,
+        [Parameter(Mandatory)][string] $Channel
+    )
+
+    [pscustomobject]@{
+        ChannelManifest = "https://aka.ms/vs/$MajorVersion/$($Channel.ToLowerInvariant())/channel"
+        Preinstall      = 'https://aka.ms/vspreinstall'
+    }
+}
+
+function ConvertFrom-VsDropUri {
+    param(
+        [Parameter(Mandatory)][AllowEmptyString()][string] $Uri,
+        [Parameter(Mandatory)][ValidateSet('ChannelManifest', 'Preinstall')][string] $Kind,
+        [int] $MajorVersion,
+        [string] $Channel,
+        [string] $Edition
+    )
+
+    if ($Kind -eq 'Preinstall') {
+        if (-not ($Uri -cmatch '^https://vsdrop\.microsoft\.com/file/v1/Products/DevDiv/Preinstall/main/(?<build>[1-9][0-9]{0,11});Preinstall\.exe$')) {
+            throw "aka.ms/vspreinstall redirected to unexpected location '$Uri'."
+        }
+        return [pscustomobject]@{ PreinstallBuild = $Matches['build'] }
+    }
+
+    if (-not ($Uri -cmatch '^https://vsdrop\.microsoft\.com/file/v1/Products/DevDiv/VS/(?<commit>[0-9a-f]{40})/(?<drop>[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12});x86ret/enu/')) {
+        throw "aka.ms redirected the Visual Studio $Kind to unexpected location '$Uri'."
+    }
+    $drop = [pscustomobject]@{ DropCommit = $Matches['commit']; DropId = $Matches['drop'] }
+    # Rebuilding the expected URL rejects any other product, channel, edition or file.
+    $expected = Get-InternalVisualStudioUri -MajorVersion $MajorVersion -Channel $Channel -Edition $Edition `
+        -DropCommit $drop.DropCommit -DropId $drop.DropId
+    if ($Uri -cne $expected.$Kind) {
+        throw "aka.ms redirected the Visual Studio $Kind to '$Uri', which is not Visual Studio $MajorVersion $Channel $Edition."
+    }
+    return $drop
+}
+
+function Get-HttpRedirectLocation {
+    param([Parameter(Mandatory)][ValidatePattern('^https://aka\.ms/', Options = 'None')][string] $Uri)
+
+    $handler = [System.Net.Http.SocketsHttpHandler]::new()
+    $handler.AllowAutoRedirect = $false
+    $client = [System.Net.Http.HttpClient]::new($handler)
+    $client.Timeout = [TimeSpan]::FromSeconds(60)
+    try {
+        $request = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Head, $Uri)
+        $response = $client.Send($request)
+        try {
+            $status = [int] $response.StatusCode
+            if ($status -notin @(301, 302, 303, 307, 308) -or -not $response.Headers.Location) {
+                throw "Expected '$Uri' to redirect, but it returned HTTP $status."
+            }
+            return ([Uri]::new([Uri] $Uri, $response.Headers.Location)).AbsoluteUri
+        }
+        finally {
+            $response.Dispose()
+        }
+    }
+    finally {
+        $client.Dispose()
+    }
+}
+
+function Resolve-RedirectUri {
+    param(
+        [Parameter(Mandatory)][Uri] $Current,
+        [Parameter(Mandatory)][string] $Location
+    )
+
+    $next = [Uri]::new($Current, $Location)
+    if ($next.Scheme -cne 'https') {
+        throw "Refusing to follow a redirect from '$($Current.GetLeftPart([UriPartial]::Path))' to a non-HTTPS location."
+    }
+    return $next
+}
+
+function Test-VsDropAuthorizationTarget {
+    param([Parameter(Mandatory)][Uri] $Uri)
+
+    # The bearer token is only ever attached to vsdrop itself, never to the
+    # storage or CDN hosts that vsdrop may redirect to.
+    return $Uri.IsAbsoluteUri -and
+        $Uri.Scheme -ceq 'https' -and
+        $Uri.Host -ceq $script:VsDropHost -and
+        $Uri.IsDefaultPort -and
+        [string]::IsNullOrEmpty($Uri.UserInfo)
+}
+
+function New-VsDropHttpClient {
+    $handler = [System.Net.Http.SocketsHttpHandler]::new()
+    $handler.AllowAutoRedirect = $false
+    $client = [System.Net.Http.HttpClient]::new($handler)
+    $client.Timeout = [TimeSpan]::FromMinutes(10)
+    return $client
+}
+
+function Send-VsDropRequest {
+    param(
+        [Parameter(Mandatory)][System.Net.Http.HttpClient] $Client,
+        [Parameter(Mandatory)][Uri] $Uri,
+        [Parameter(Mandatory)][string] $AccessToken
+    )
+
+    $current = $Uri
+    for ($hop = 0; $hop -le 5; $hop++) {
+        if ($current.Scheme -cne 'https') {
+            throw 'Refusing to send a request to a non-HTTPS location.'
+        }
+        $target = $current.GetLeftPart([UriPartial]::Path)
+        $request = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Get, $current)
+        if (Test-VsDropAuthorizationTarget -Uri $current) {
+            $request.Headers.Authorization = [System.Net.Http.Headers.AuthenticationHeaderValue]::new('Bearer', $AccessToken)
+        }
+        $response = $Client.Send($request, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead)
+        $status = [int] $response.StatusCode
+        if ($status -in @(301, 302, 303, 307, 308)) {
+            $location = $response.Headers.Location
+            $response.Dispose()
+            if (-not $location) {
+                throw "'$target' returned HTTP $status without a Location header."
+            }
+            $current = Resolve-RedirectUri -Current $current -Location $location.OriginalString
+            continue
+        }
+        if ($response.IsSuccessStatusCode) {
+            return $response
+        }
+        $response.Dispose()
+        switch ($status) {
+            401 {
+                throw "vsdrop rejected the access token for '$target' (HTTP 401). Sign in to Azure CLI with your Microsoft corporate account: az login --tenant $($script:MicrosoftTenantId)"
+            }
+            403 {
+                throw "The signed-in account may not read '$target' (HTTP 403). It needs access to internal Visual Studio drops."
+            }
+            default {
+                throw "Request for '$target' failed with HTTP $status."
+            }
+        }
+    }
+    throw "Too many redirects for '$($Uri.GetLeftPart([UriPartial]::Path))'."
+}
+
+function Get-RemoteFileSha256 {
+    param(
+        [Parameter(Mandatory)][string] $Uri,
+        [Parameter(Mandatory)][string] $AccessToken
+    )
+
+    $client = New-VsDropHttpClient
+    try {
+        $response = Send-VsDropRequest -Client $client -Uri $Uri -AccessToken $AccessToken
+        try {
+            $length = $response.Content.Headers.ContentLength
+            if ($null -ne $length -and $length -gt $script:MaxRemoteFileBytes) {
+                throw "'$Uri' is larger than the $($script:MaxRemoteFileBytes / 1MB) MB limit."
+            }
+            $stream = $response.Content.ReadAsStream()
+            $hash = [System.Security.Cryptography.IncrementalHash]::CreateHash(
+                [System.Security.Cryptography.HashAlgorithmName]::SHA256
+            )
+            try {
+                $buffer = [byte[]]::new(81920)
+                $total = 0L
+                while (($read = $stream.Read($buffer, 0, $buffer.Length)) -gt 0) {
+                    $total += $read
+                    if ($total -gt $script:MaxRemoteFileBytes) {
+                        throw "'$Uri' is larger than the $($script:MaxRemoteFileBytes / 1MB) MB limit."
+                    }
+                    $hash.AppendData($buffer, 0, $read)
+                }
+                return [Convert]::ToHexString($hash.GetHashAndReset()).ToLowerInvariant()
+            }
+            finally {
+                $hash.Dispose()
+                $stream.Dispose()
+            }
+        }
+        finally {
+            $response.Dispose()
+        }
+    }
+    finally {
+        $client.Dispose()
+    }
+}
+
+function Test-RemoteFileAvailable {
+    param(
+        [Parameter(Mandatory)][string] $Uri,
+        [Parameter(Mandatory)][string] $AccessToken
+    )
+
+    $client = New-VsDropHttpClient
+    try {
+        (Send-VsDropRequest -Client $client -Uri $Uri -AccessToken $AccessToken).Dispose()
+    }
+    finally {
+        $client.Dispose()
+    }
+}
+
+function Get-EntraAccessToken {
+    param(
+        [Parameter(Mandatory)][string] $Resource,
+        [Parameter(Mandatory)][string] $TenantId
+    )
+
+    if (-not $script:AllowedTokenResources.ContainsKey($Resource) -or
+        $script:AllowedTokenResources[$Resource] -cne $TenantId) {
+        throw "Access tokens may only be requested for allowlisted resources; '$Resource' in tenant '$TenantId' is not allowed."
+    }
+
+    try {
+        $text = Invoke-AzCommand -Arguments @(
+            'account', 'get-access-token',
+            '--resource', $Resource,
+            '--tenant', $TenantId,
+            '--output', 'json', '--only-show-errors'
+        )
+    }
+    catch {
+        $message = $_.Exception.Message
+        if ($message -match 'AADSTS65001') {
+            throw "Microsoft Entra ID will not issue an Azure CLI token for '$Resource' because Azure CLI is not consented for that resource (AADSTS65001). Internal Visual Studio builds cannot be downloaded with Azure CLI credentials; see 'Internal Visual Studio builds' in README.md."
+        }
+        if ($message -match 'AADSTS(50076|50078|50079|53003|70043|700082)|interaction_required|az login') {
+            throw "Azure CLI needs a fresh sign-in for tenant '$TenantId'. Run: az login --tenant $TenantId --scope $Resource/.default`n$message"
+        }
+        throw
+    }
+
+    try {
+        $response = $text | ConvertFrom-Json
+    }
+    catch {
+        throw 'Azure CLI returned an unreadable access token response.'
+    }
+    $accessToken = [string](Get-PropertyValue $response 'accessToken')
+    if ($accessToken.Length -gt 16384 -or $accessToken -cnotmatch '^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*$') {
+        throw 'Azure CLI returned an access token in an unexpected format.'
+    }
+    Register-RuntimeSecret -Secret $accessToken
+
+    $expiresOn = Get-PropertyValue $response 'expires_on'
+    if ($null -ne $expiresOn) {
+        $remaining = [DateTimeOffset]::FromUnixTimeSeconds([long] $expiresOn) - [DateTimeOffset]::UtcNow
+        if ($remaining -lt [TimeSpan]::FromMinutes(5)) {
+            Unregister-RuntimeSecret -Secret $accessToken
+            throw "The Azure CLI access token for '$Resource' expires in less than five minutes. Retry in a few minutes."
+        }
+    }
+    return $accessToken
+}
+
+function Resolve-VisualStudioBuild {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][pscustomobject] $Config,
+        [switch] $Offline
+    )
+
+    $visualStudio = $Config.toolchain.visualStudio
+    if ((Get-PropertyValue $visualStudio 'source') -ne 'internal') {
+        return $null
+    }
+    $internal = $visualStudio.internal
+    $majorVersion = [int] $internal.majorVersion
+    $channel = [string] $internal.channel
+    $edition = [string] $visualStudio.edition
+    $pinned = if ($internal.build -is [string]) { $null } else { $internal.build }
+
+    if ($pinned) {
+        $dropCommit = $pinned.dropCommit
+        $dropId = $pinned.dropId
+        $preinstallBuild = $pinned.preinstallBuild
+    }
+    elseif ($Offline) {
+        throw "toolchain.visualStudio.internal.build is 'latest', which can only be resolved online. Plan without -Offline, or pin a build."
+    }
+    else {
+        # The channel link is what existing installs of this channel update to.
+        # The bootstrapper link can move to a newer drop first, so the
+        # bootstrapper is taken from the channel manifest's drop instead.
+        $aka = Get-InternalVisualStudioAkaUri -MajorVersion $majorVersion -Channel $channel
+        $channelDrop = ConvertFrom-VsDropUri -Kind ChannelManifest -Uri (Get-HttpRedirectLocation -Uri $aka.ChannelManifest) `
+            -MajorVersion $majorVersion -Channel $channel -Edition $edition
+        $dropCommit = $channelDrop.DropCommit
+        $dropId = $channelDrop.DropId
+        $preinstallBuild = (ConvertFrom-VsDropUri -Kind Preinstall -Uri (Get-HttpRedirectLocation -Uri $aka.Preinstall)).PreinstallBuild
+    }
+
+    $uris = Get-InternalVisualStudioUri -MajorVersion $majorVersion -Channel $channel -Edition $edition `
+        -DropCommit $dropCommit -DropId $dropId
+    $preinstallUri = Get-PreinstallUri -PreinstallBuild $preinstallBuild
+
+    if ($Offline) {
+        $bootstrapperSha256 = $pinned.bootstrapperSha256
+        $preinstallSha256 = $pinned.preinstallSha256
+        $verified = $false
+    }
+    else {
+        $token = $null
+        try {
+            $token = Get-EntraAccessToken -Resource $script:VsDropResource -TenantId $script:MicrosoftTenantId
+            $bootstrapperSha256 = Get-RemoteFileSha256 -Uri $uris.Bootstrapper -AccessToken $token
+            $preinstallSha256 = Get-RemoteFileSha256 -Uri $preinstallUri -AccessToken $token
+            Test-RemoteFileAvailable -Uri $uris.ChannelManifest -AccessToken $token
+        }
+        catch {
+            throw "Unable to verify internal Visual Studio build $majorVersion $channel ($dropId): $(Hide-RuntimeSecret $_.Exception.Message)"
+        }
+        finally {
+            Unregister-RuntimeSecret -Secret $token
+            $token = $null
+        }
+        if ($pinned -and $bootstrapperSha256 -cne $pinned.bootstrapperSha256) {
+            throw "The pinned bootstrapperSha256 does not match the bootstrapper in drop $dropId ($bootstrapperSha256)."
+        }
+        if ($pinned -and $preinstallSha256 -cne $pinned.preinstallSha256) {
+            throw "The pinned preinstallSha256 does not match Preinstall.exe build $preinstallBuild ($preinstallSha256)."
+        }
+        $verified = $true
+    }
+
+    [pscustomobject]@{
+        majorVersion       = $majorVersion
+        channel            = $channel
+        edition            = $edition
+        dropCommit         = $dropCommit
+        dropId             = $dropId
+        bootstrapperSha256 = $bootstrapperSha256
+        preinstallBuild    = $preinstallBuild
+        preinstallSha256   = $preinstallSha256
+        bootstrapperUri    = $uris.Bootstrapper
+        channelManifestUri = $uris.ChannelManifest
+        preinstallUri      = $preinstallUri
+        verified           = $verified
+    }
+}
+
+#endregion
+
 #region Runtime secrets and private files
 
 function New-RuntimePassword {
@@ -788,6 +1274,9 @@ function Get-RuntimeSecretValue {
     switch ($Descriptor.kind) {
         'generatedPassword' {
             $value = New-RuntimePassword
+        }
+        'entraAccessToken' {
+            $value = Get-EntraAccessToken -Resource $Descriptor.resource -TenantId $Descriptor.tenantId
         }
         default {
             throw "Unsupported runtime secret kind '$($Descriptor.kind)'."
@@ -1041,6 +1530,7 @@ function Invoke-AzureDevVmPlan {
 
 Export-ModuleMember -Function @(
     'Assert-Config',
+    'Resolve-VisualStudioBuild',
     'New-AzureDevVmPlan',
     'Invoke-AzurePreflight',
     'Invoke-AzureDevVmPlan'

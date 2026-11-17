@@ -4,7 +4,13 @@ param(
     [Parameter(Mandatory)][string] $VisualStudioWorkloads,
     [string] $VisualStudioComponents,
     [Parameter(Mandatory)][string] $IncludeRecommended,
-    [Parameter(Mandatory)][string] $AdminUsername
+    [Parameter(Mandatory)][string] $AdminUsername,
+    [string] $VisualStudioSource = 'public',
+    [string] $InternalMajorVersion,
+    [string] $InternalChannel,
+    [string] $DropCommit,
+    [string] $DropId,
+    [string] $BootstrapperSha256
 )
 
 Set-StrictMode -Version Latest
@@ -17,6 +23,9 @@ $allowedSdkPackages = @(
     'Microsoft.DotNet.SDK.10'
 )
 $allowedEditions = @('Enterprise', 'Professional', 'Community')
+$allowedVisualStudioSources = @('public', 'internal')
+$allowedInternalMajorVersions = @('17', '18')
+$allowedInternalChannels = @('int.main', 'IntPreview')
 $allowedWorkloads = @(
     'Microsoft.VisualStudio.Workload.ManagedDesktop',
     'Microsoft.VisualStudio.Workload.NetWeb',
@@ -55,9 +64,11 @@ function Assert-Allowlisted {
     }
 }
 
-$sdkList = ConvertFrom-List $SdkPackages
-$workloadList = ConvertFrom-List $VisualStudioWorkloads
-$componentList = ConvertFrom-List $VisualStudioComponents
+# @() keeps one-item lists as arrays; Windows PowerShell strict mode rejects
+# .Count on the scalar a function returns for a single item.
+$sdkList = @(ConvertFrom-List $SdkPackages)
+$workloadList = @(ConvertFrom-List $VisualStudioWorkloads)
+$componentList = @(ConvertFrom-List $VisualStudioComponents)
 $includeRecommendedValue = $false
 if (-not [bool]::TryParse($IncludeRecommended, [ref]$includeRecommendedValue)) {
     throw "IncludeRecommended must be 'True' or 'False', not '$IncludeRecommended'."
@@ -71,6 +82,61 @@ if ($VisualStudioEdition -notin $allowedEditions) {
 }
 if ($workloadList.Count -eq 0) {
     throw 'At least one Visual Studio workload is required.'
+}
+if ($allowedVisualStudioSources -cnotcontains $VisualStudioSource) {
+    throw "Unsupported Visual Studio source '$VisualStudioSource'."
+}
+if ($VisualStudioSource -ceq 'internal') {
+    if ($allowedEditions -cnotcontains $VisualStudioEdition) {
+        throw "Unsupported Visual Studio edition '$VisualStudioEdition'."
+    }
+    if ($allowedInternalMajorVersions -cnotcontains $InternalMajorVersion) {
+        throw "Unsupported InternalMajorVersion '$InternalMajorVersion'."
+    }
+    if ($allowedInternalChannels -cnotcontains $InternalChannel) {
+        throw "Unsupported InternalChannel '$InternalChannel'."
+    }
+    if ($DropCommit -cnotmatch '^[0-9a-f]{40}$') {
+        throw "Invalid DropCommit '$DropCommit'."
+    }
+    if ($DropId -cnotmatch '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') {
+        throw "Invalid DropId '$DropId'."
+    }
+    if ($BootstrapperSha256 -cnotmatch '^[0-9a-f]{64}$') {
+        throw "Invalid BootstrapperSha256 '$BootstrapperSha256'."
+    }
+}
+elseif ($InternalMajorVersion -or $InternalChannel -or $DropCommit -or $DropId -or $BootstrapperSha256) {
+    throw 'Internal Visual Studio build parameters require VisualStudioSource internal.'
+}
+
+function Get-InternalVisualStudioUri {
+    param(
+        [Parameter(Mandatory)][string] $MajorVersion,
+        [Parameter(Mandatory)][string] $Channel,
+        [Parameter(Mandatory)][string] $Edition,
+        [Parameter(Mandatory)][string] $DropCommit,
+        [Parameter(Mandatory)][string] $DropId
+    )
+
+    $drop = "https://vsdrop.microsoft.com/file/v1/Products/DevDiv/VS/$DropCommit/$DropId;x86ret/enu"
+    $product = "VisualStudio.$MajorVersion.$Channel"
+    [pscustomobject]@{
+        Bootstrapper    = "$drop/$product.Bootstrappers.$Edition/vs_$Edition.exe"
+        ChannelManifest = "$drop/$product.Manifest/$product.chman"
+    }
+}
+
+function Assert-FileSha256 {
+    param(
+        [Parameter(Mandatory)][string] $Path,
+        [Parameter(Mandatory)][string] $ExpectedSha256
+    )
+
+    $actual = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($actual -cne $ExpectedSha256) {
+        throw "Refusing to use '$Path': SHA-256 '$actual' does not match the approved '$ExpectedSha256'."
+    }
 }
 
 function Assert-MicrosoftSigned {
@@ -149,6 +215,7 @@ function Write-VisualStudioLogTail {
 $agencyRoot = Join-Path $env:ProgramData 'Agency'
 $stateRoot = Join-Path $agencyRoot 'AzureDevVm'
 $toolchainRoot = Join-Path $stateRoot 'toolchain'
+[System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor [System.Net.SecurityProtocolType]::Tls12
 foreach ($directory in @($agencyRoot, $stateRoot, $toolchainRoot)) {
     Initialize-ProtectedDirectory -Path $directory
 }
@@ -174,11 +241,36 @@ foreach ($package in $sdkList) {
     'Machine'
 )
 
-$editionSlug = $VisualStudioEdition.ToLowerInvariant()
-$bootstrapperPath = Join-Path $workDirectory "vs_$editionSlug.exe"
-Invoke-WebRequest -UseBasicParsing -Uri "https://aka.ms/vs/17/release/vs_$editionSlug.exe" -OutFile $bootstrapperPath
-Assert-MicrosoftSigned -Path $bootstrapperPath
-$installerArguments = @('--wait', '--quiet', '--norestart')
+$installerArguments = @()
+$stagedDropDirectory = $null
+if ($VisualStudioSource -ceq 'internal') {
+    # Internal builds are unsigned. The bootstrapper staged by
+    # Get-InternalVisualStudioBuild.ps1 is checked against the approved hash.
+    $internalRoot = Join-Path $stateRoot 'internal-vs'
+    $stagedDropDirectory = Join-Path $internalRoot $DropId
+    foreach ($directory in @($internalRoot, $stagedDropDirectory)) {
+        Initialize-ProtectedDirectory -Path $directory
+    }
+    $stagedBootstrapper = Join-Path $stagedDropDirectory "vs_$VisualStudioEdition.exe"
+    if (-not (Test-Path -LiteralPath $stagedBootstrapper -PathType Leaf)) {
+        throw "The internal Visual Studio bootstrapper for drop '$DropId' has not been downloaded."
+    }
+    $bootstrapperPath = Join-Path $workDirectory "vs_$VisualStudioEdition.exe"
+    Copy-Item -LiteralPath $stagedBootstrapper -Destination $bootstrapperPath
+    Assert-FileSha256 -Path $bootstrapperPath -ExpectedSha256 $BootstrapperSha256
+    $channelManifest = (Get-InternalVisualStudioUri -MajorVersion $InternalMajorVersion -Channel $InternalChannel `
+        -Edition $VisualStudioEdition -DropCommit $DropCommit -DropId $DropId).ChannelManifest
+    # Install exactly the approved drop, but keep receiving updates from the channel.
+    $updateChannel = "https://aka.ms/vs/$InternalMajorVersion/$($InternalChannel.ToLowerInvariant())/channel"
+    $installerArguments += @('--channelUri', $updateChannel, '--installChannelUri', $channelManifest)
+}
+else {
+    $editionSlug = $VisualStudioEdition.ToLowerInvariant()
+    $bootstrapperPath = Join-Path $workDirectory "vs_$editionSlug.exe"
+    Invoke-WebRequest -UseBasicParsing -Uri "https://aka.ms/vs/17/release/vs_$editionSlug.exe" -OutFile $bootstrapperPath
+    Assert-MicrosoftSigned -Path $bootstrapperPath
+}
+$installerArguments += @('--wait', '--quiet', '--norestart')
 foreach ($workload in $workloadList) {
     $installerArguments += @('--add', $workload)
 }
@@ -195,6 +287,9 @@ if ($installation.ExitCode -notin @(0, 3010)) {
     throw "Visual Studio bootstrapper failed for edition '$VisualStudioEdition' (exit $($installation.ExitCode))."
 }
 Remove-Item -LiteralPath $workDirectory -Recurse -Force -ErrorAction SilentlyContinue
+if ($stagedDropDirectory) {
+    Remove-Item -LiteralPath $stagedDropDirectory -Recurse -Force -ErrorAction SilentlyContinue
+}
 
 $localUser = Get-LocalUser -Name $AdminUsername -ErrorAction Stop
 if ($localUser.Enabled) {

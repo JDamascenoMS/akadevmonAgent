@@ -13,6 +13,7 @@ It can run directly as a repository agent or be installed as an Agency/Copilot p
 - The hash also covers the content of every VM-side script, so changing one invalidates approval. Plans contain no local absolute paths. At apply time each script is copied to a private directory and re-hashed; that verified copy is what Azure CLI uploads.
 - Plan values that Azure CLI would expand as `@file` references (for example a tag value starting with `@`) are rejected. Only runtime placeholders become `@file` references.
 - Runtime secrets, such as the strong bootstrap password, are generated only at apply time. They are never read from configuration, printed, or included in the plan or its hash. They are never passed on the Azure CLI command line, where other local processes could read them. Instead they are written to a per-run directory that only the invoking user can read and passed with Azure CLI `@file` syntax. The directory is overwritten and deleted when apply finishes. Secret values are redacted from every error message. The local bootstrap account is disabled after toolchain installation succeeds.
+- Access tokens for internal Visual Studio builds and Azure DevOps test sources are short-lived Microsoft Entra tokens of the account signed in to Azure CLI; no passwords or PATs are stored. Only the vsdrop and Azure DevOps resources can be requested. Planning uses a token to check the files it pins and then discards it. Apply requests a fresh token, handles it like a runtime secret, and passes it to the VM only as a Run Command protected parameter. On the VM it stays in memory, is sent only to its own host, and is cleared after the download.
 - On Windows, Azure CLI is invoked through its bundled Python rather than the `az.cmd` batch shim. `cmd.exe` would otherwise drop empty arguments, strip JSON quotes, and expand `%VAR%`, `^`, and `&`.
 - The VM-side installer verifies that `dotnet-install.ps1` and the public Visual Studio bootstrapper carry a valid Authenticode signature from Microsoft Corporation before executing them, so a compromised endpoint or proxy cannot turn a download into SYSTEM-level code execution. Internal Visual Studio builds are unsigned; they are checked against SHA-256 hashes bound into the plan hash instead. Downloads are staged in fresh directories under `C:\ProgramData\Agency` that only SYSTEM and Administrators can change. The installer refuses pre-existing directories owned by other users, and refuses reparse points.
 - Toolchain setup uses managed Run Command with a four-hour timeout to accommodate Visual Studio workloads. Azure CLI reports success even when a Run Command script fails, so apply reads the instance view and fails unless the execution succeeded with exit code 0. The script output tail is included in the error. The Run Command resource is always deleted afterwards.
@@ -219,6 +220,8 @@ agency copilot --agent azure-dev-vm
 
 Ask the agent to provision the VM described by `.agency/azure-dev-vm.json`. It will run preflight, show the full Azure CLI plan and plan hash, and request explicit approval before applying it.
 
+To run headed tests on a provisioned VM, ask the agent to run the tests described by `.agency/vm-test-run.json`. A test run is planned and approved separately: approving a provisioning plan never approves a test run.
+
 The existing GitHub MCP server may remain enabled. It is not used for Azure provisioning, and no additional MCP server is required.
 
 ## Test as a local plugin
@@ -311,6 +314,14 @@ az vm deallocate --resource-group <resource-group> --name <vm-name>
 ```
 
 Deletion is intentionally outside the agent workflow. Review all resources in the target resource group before deleting the VM or resource group.
+
+After a failed test run, the VM may keep `C:\ProgramData\Agency\TestRuns\<run-id>` for diagnosis. If the runner failed, its `results\content\logs` folder holds the runner log and the output of each phase. Delete the folder as an administrator once it is no longer needed. If apply itself was interrupted, the Run Command `agency-test-run` and the scheduled task `\Agency\TestRun-<run-id>` may also remain:
+
+```powershell
+az vm run-command delete --resource-group <resource-group> --vm-name <vm-name> --run-command-name agency-test-run --yes
+```
+
+Evidence blobs stay in the container until a lifecycle management rule or a person deletes them.
 
 ## Test
 

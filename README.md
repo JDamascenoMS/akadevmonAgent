@@ -1,6 +1,6 @@
 # Agency Azure Development VM Agent
 
-This repository contains an Agency-compatible GitHub Copilot agent that plans and provisions a private Azure Windows development VM. It installs selected .NET SDKs and Visual Studio workloads, enables Microsoft Entra sign-in, assigns VM-scoped login roles, and configures auto-shutdown. Visual Studio comes from the public 2022 release or, optionally, from an [internal build](#internal-visual-studio-builds).
+This repository contains an Agency-compatible GitHub Copilot agent that plans and provisions a private Azure Windows development VM. It installs selected .NET SDKs and Visual Studio workloads, enables Microsoft Entra sign-in, assigns VM-scoped login roles, and configures auto-shutdown. Visual Studio comes from the public 2022 release or, optionally, from an [internal build](#internal-visual-studio-builds). Optionally, a local test user signs in automatically so that [headed Playwright tests](#headed-test-runs) can run on the VM and upload their evidence.
 
 It can run directly as a repository agent or be installed as an Agency/Copilot plugin.
 
@@ -20,6 +20,7 @@ It can run directly as a repository agent or be installed as an Agency/Copilot p
 - Preflight selects the configured subscription, then verifies that it belongs to the configured tenant.
 - Provisioning stops on the first failure and reports partial state. It never silently deletes resources.
 - The optional interactive test user is a local non-administrator whose password is generated on the VM and stored only as an LSA secret. See [Interactive test session](#interactive-test-session).
+- Headed test runs are a separate entry point with their own plan and approval hash, which covers the resolved commit. Test code runs only as the test user and is treated as untrusted by the SYSTEM-side script and by the host that extracts its evidence. See [Headed test runs](#headed-test-runs).
 
 ## Prerequisites
 
@@ -27,7 +28,7 @@ It can run directly as a repository agent or be installed as an Agency/Copilot p
 - PowerShell 7.4 or later.
 - Azure CLI authenticated to the configured tenant (`az login --tenant <tenant-id>`). On Windows, use the MSI or winget installation, which bundles Python next to `az.cmd`. Other batch-shim installations are refused.
 - Azure permissions to create the VM and related resources, install VM extensions, and create VM-scoped role assignments. Restarting the VM is also required when `interactiveTestSession` is enabled.
-- An existing VNet and subnet with approved private client connectivity, private name resolution, and outbound HTTPS access for Azure/Entra endpoints, `dot.net`, `aka.ms`, and Visual Studio downloads. Internal builds also need `vsdrop.microsoft.com` and the storage locations it redirects to.
+- An existing VNet and subnet with approved private client connectivity, private name resolution, and outbound HTTPS access for Azure/Entra endpoints, `dot.net`, `aka.ms`, and Visual Studio downloads. Internal builds also need `vsdrop.microsoft.com` and the storage locations it redirects to. Headed test runs also need `dev.azure.com`, `api.nuget.org`, the Playwright browser downloads (except for `msedge`), and the evidence storage account.
 - Same-tenant Entra user or group object IDs. Guest accounts cannot sign in through `AADLoginForWindows`.
 
 The provisioning identity generally needs VM/resource creation rights and `Microsoft.Authorization/roleAssignments/write`. A user needs `Virtual Machine Administrator Login` or `Virtual Machine User Login`; Owner or Contributor alone does not grant VM sign-in.
@@ -124,6 +125,89 @@ Windows 11 allows one interactive session at a time. Signing in over RDP or Bast
 - Automatic sign-in of a local user on a Microsoft Entra joined Windows Server 2025 VM with `DefaultDomainName` set to the computer name.
 - Whether turning off the first sign-in animation and the privacy settings screen is enough for the first automatic sign-in to reach the desktop.
 - Whether every `powercfg` change is accepted on Azure VM sizes.
+
+## Headed test runs
+
+[`scripts/Invoke-VmTestRun.ps1`](scripts/Invoke-VmTestRun.ps1) runs a Microsoft.Playwright for .NET test project headed, in the desktop of the [interactive test user](#interactive-test-session) of a provisioned VM, and downloads the evidence. It is separate from provisioning, with its own plan and approval hash. The only Azure resource it creates is a temporary Run Command, which it deletes again.
+
+### Set up
+
+The VM configuration needs `interactiveTestSession` enabled and an `evidence` section:
+
+```json
+"evidence": {
+  "storageAccountResourceId": "/subscriptions/.../providers/Microsoft.Storage/storageAccounts/stdevvmevidence",
+  "containerName": "playwright-evidence",
+  "identityResourceId": "/subscriptions/.../providers/Microsoft.ManagedIdentity/userAssignedIdentities/id-devvm-evidence"
+}
+```
+
+The storage account, container and user-assigned managed identity must already exist. Assign the identity **Storage Blob Data Contributor** on the container. Provisioning attaches the identity to the VM next to its system-assigned identity, which needs `Microsoft.ManagedIdentity/userAssignedIdentities/assign/action` on the identity. Preflight checks this action, the container, and the identity's role at the container, storage account, resource group or subscription scope. Assignments made at a management group are not detected. The VM's subnet must reach the storage account's blob endpoint, which needs a private endpoint and private DNS if public network access is disabled.
+
+The account signed in to Azure CLI when tests run needs:
+
+- `Microsoft.Compute/virtualMachines/runCommands/write`, `read` and `delete` on the VM;
+- Storage Blob Data Reader (or Contributor) on the container, because the evidence is downloaded with Azure CLI `--auth-mode login`;
+- read access to the Azure DevOps repository.
+
+Copy [`.agency/vm-test-run.example.json`](.agency/vm-test-run.example.json) to `.agency/vm-test-run.json`. The contract is [`.agency/vm-test-run.schema.json`](.agency/vm-test-run.schema.json):
+
+- `source` is an Azure DevOps Git repository and the Microsoft Entra tenant of its organization. GitHub repositories are not supported. Use IDs for project or repository names that contain spaces. `ref` is either a `commit` or a `branch`. A branch is resolved to its current commit whenever a plan is made, and the commit is part of the plan hash, so a new commit needs a new approval.
+- `test.projectPath` is the repository-relative `.csproj` of the test project. `settingsPath` is an optional `.runsettings` file and `filter` an optional `dotnet test --filter` expression.
+- `test.browser` is `chromium`, `firefox`, `webkit` or `msedge`. `msedge` uses the Microsoft Edge installed on the VM. The others are installed by Playwright for the test user on every run, which reuses earlier downloads.
+- `test.timeoutMinutes` (5-240) limits restoring, building, installing the browser and running the tests together.
+
+The VM must be running with the test user's desktop signed in. On Windows 11, a Remote Desktop connection disconnects that desktop until the VM restarts. Start only one run per VM at a time: runs share the desktop and the Run Command name `agency-test-run`.
+
+### Plan and run
+
+```powershell
+pwsh -NoProfile -File .\scripts\Invoke-VmTestRun.ps1 `
+  -VmConfigPath .\.agency\azure-dev-vm.json `
+  -TestConfigPath .\.agency\vm-test-run.json `
+  -Plan
+```
+
+Planning checks that the VM is running, has the identity, and that the signed-in account has the permissions above. It requests an Azure DevOps token to check that the commit, the test project and the settings file exist, then discards it. `-Offline` skips all of this, needs a `commit` rather than a branch, and must not be used as evidence that a run can work.
+
+```powershell
+pwsh -NoProfile -File .\scripts\Invoke-VmTestRun.ps1 `
+  -VmConfigPath .\.agency\azure-dev-vm.json `
+  -TestConfigPath .\.agency\vm-test-run.json `
+  -Apply `
+  -ExpectedPlanHash <64-character-plan-hash>
+```
+
+Apply prints a JSON result with `status`, `runId`, `commit`, the failed phase if any, the test counts and the evidence folder. It exits with 0 only when the status is `Passed`: every phase succeeded within the time limit, no test failed, and at least one test ran, so a filter that matches nothing fails the run. Failed tests exit with 1. Any other failure prints an error and no result. If the tests ran but the evidence could not be retrieved, the error names the run and its blob.
+
+### What happens on the VM
+
+1. Apply requests a fresh Azure DevOps token (resource `499b84ac-1321-427f-aa17-267ca6975798`) for `source.tenantId` and runs [`scripts/Invoke-PlaywrightTestRun.ps1`](scripts/Invoke-PlaywrightTestRun.ps1) as SYSTEM through Run Command, with a timeout of `timeoutMinutes` plus 45 minutes.
+2. The script checks that the test user was created by this tool and is not an administrator. It waits up to 5 minutes for the user's unlocked desktop in the console session, and checks that the .NET SDK, and Microsoft Edge for `msedge`, are installed.
+3. It downloads a zip of the approved commit from the Azure DevOps REST API into `C:\ProgramData\Agency\TestRuns\<run-id>`, which only SYSTEM and Administrators can change. There is no Git on the VM. The archive contains only the files of the commit: submodules are not included, and Git LFS files are their pointer files. The token is then cleared. SYSTEM checks every entry name, the entry count and the expanded size before extracting the archive.
+4. A scheduled task starts the runner as the test user in its desktop (logon type Interactive, limited rights). It runs `dotnet restore` against nuget.org only (`--source` overrides `nuget.config` sources, so private feeds are not available), `dotnet build`, `playwright install <browser>` except for `msedge`, and `dotnet test` with a TRX logger and `Playwright.LaunchOptions.Headless=false`. It sets `HEADED=1`, `BROWSER` and `AGENCY_EVIDENCE_DIR`. It takes desktop screenshots at the start, every 15 seconds while tests run (keeping the last 40), and at the end.
+5. The runner zips the logs, screenshots, TRX files and `AGENCY_EVIDENCE_DIR` and uploads the zip with the user-assigned identity to `testruns/<vm-name>/<run-id>/evidence.zip`. It never overwrites an existing blob. It then deletes the sources and evidence as the test user and writes a small summary.
+6. SYSTEM reads and strictly validates the summary, unregisters the task, stops leftover `dotnet`, test host, MSBuild and browser processes of the test user, removes the run directory, and reports the result. If anything fails, the run directory is kept on the VM for diagnosis; when the runner itself failed, the error gives the path of its logs.
+7. The host downloads the blob, checks that its size and SHA-256 match what the VM reported, and extracts it into `test-evidence\<run-id>\evidence` (change this with `-EvidenceDirectory`). It refuses an existing run folder, and checks every entry name, at most 20,000 entries and 8 GB expanded, before writing anything.
+
+The evidence folder contains `logs` (the runner log and the output of each phase), `screenshots`, `trx` and `evidence`. Playwright records video and traces only when test code asks for them, so write them under `AGENCY_EVIDENCE_DIR`: for example, set `BrowserNewContextOptions.RecordVideoDir` to a folder in it and save traces there with `Context.Tracing.StopAsync`. Open a trace with `pwsh bin/Debug/<tfm>/playwright.ps1 show-trace <trace.zip>` in the test project, or at <https://trace.playwright.dev>.
+
+Blobs are never deleted by this tool. Use a lifecycle management rule on the `testruns/` prefix to expire them.
+
+### Security trade-offs
+
+- The Azure DevOps token is handled like the vsdrop token: it is never part of the plan, its hash, the displayed commands, or error messages; it is passed as a Run Command protected parameter and kept in memory on the VM. It is sent only to `https://dev.azure.com`; redirects to any other host are followed without it. It is cleared before the test user's task starts, so test code never receives it. VM administrators could read it while the step runs.
+- Test code is treated as untrusted. It runs as the non-administrator test user, which can change only the sources, the evidence folders and the content of the summary file. The test user cannot change the run or results folders themselves, so it cannot redirect SYSTEM through a link. SYSTEM never deletes a folder tree the test user can write to; the runner deletes those as the test user.
+- Any process on the VM, including test code, can get tokens for the VM's managed identities from the instance metadata service. With Storage Blob Data Contributor on the container, test code can read, overwrite and delete other runs' evidence there. Give the identity no other roles, and run only test code you trust. This tool grants the system-assigned identity no roles.
+- Screenshots capture the whole desktop of the test user, including anything the tests display.
+
+### Not yet verified on a VM
+
+- The layout and redirects of the Azure DevOps zip download for a pinned commit.
+- Starting a scheduled task with logon type Interactive in the automatic sign-in session, and taking screenshots from it.
+- Reaching the instance metadata service and the storage account from the test user's session, especially through a private endpoint.
+- Microsoft Edge being present on the Windows Server 2025 image.
+- The access control of the summary file and the results folder on a real VM.
 
 ## Run through Agency
 
@@ -230,7 +314,7 @@ Deletion is intentionally outside the agent workflow. Review all resources in th
 
 ## Test
 
-Tests never contact Azure or vsdrop. They exercise local validation and deterministic planning. Apply logic runs against a mocked Azure CLI, vsdrop downloads against a fake HTTP handler, and argument passing is checked with a stand-in process. On Windows, VM-side scripts are also run under Windows PowerShell 5.1 to check that invalid input is rejected before anything changes. Pester 5 or later is required:
+Tests never contact Azure, vsdrop or Azure DevOps. They exercise local validation and deterministic planning. Apply logic, including test runs and evidence download, runs against a mocked Azure CLI, vsdrop and Azure DevOps requests against a fake HTTP handler, and argument passing is checked with a stand-in process. On Windows, VM-side scripts are also run under Windows PowerShell 5.1 to check that invalid input is rejected before anything changes. Pester 5 or later is required:
 
 ```powershell
 pwsh -NoProfile -Command "Import-Module Pester -MinimumVersion 5.0; Invoke-Pester -Path .\tests -Output Detailed"

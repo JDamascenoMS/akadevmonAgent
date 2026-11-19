@@ -61,5 +61,10 @@
   "interactiveTestSession": {
     "enabled": true,
     "username": "pwtester"
+  },
+  "evidence": {
+    "storageAccountResourceId": "/subscriptions/22222222-2222-4222-8222-222222222222/resourceGroups/rg-devvm-evidence-example/providers/Microsoft.Storage/storageAccounts/stdevvmevidence",
+    "containerName": "playwright-evidence",
+    "identityResourceId": "/subscriptions/22222222-2222-4222-8222-222222222222/resourceGroups/rg-devvm-evidence-example/providers/Microsoft.ManagedIdentity/userAssignedIdentities/id-devvm-evidence"
   }
 }

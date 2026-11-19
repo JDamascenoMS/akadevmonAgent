@@ -1,0 +1,20 @@
+{
+  "$schema": "./vm-test-run.schema.json",
+  "schemaVersion": 1,
+  "source": {
+    "tenantId": "72f988bf-86f1-41af-91ab-2d7cd011db47",
+    "organization": "contoso",
+    "project": "WebApp",
+    "repository": "WebApp.UITests",
+    "ref": {
+      "commit": "0123456789abcdef0123456789abcdef01234567"
+    }
+  },
+  "test": {
+    "projectPath": "tests/WebApp.UITests/WebApp.UITests.csproj",
+    "settingsPath": "tests/WebApp.UITests/headed.runsettings",
+    "filter": "TestCategory=Smoke",
+    "browser": "msedge",
+    "timeoutMinutes": 60
+  }
+}

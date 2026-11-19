@@ -353,6 +353,29 @@
           "pattern": "^[a-z][a-z0-9]{2,19}$"
         }
       }
+    },
+    "evidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "storageAccountResourceId",
+        "containerName",
+        "identityResourceId"
+      ],
+      "properties": {
+        "storageAccountResourceId": {
+          "type": "string",
+          "pattern": "^/subscriptions/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/resourceGroups/[A-Za-z0-9][A-Za-z0-9._()-]{0,88}[A-Za-z0-9_]/providers/Microsoft\\.Storage/storageAccounts/[a-z0-9]{3,24}$"
+        },
+        "containerName": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$"
+        },
+        "identityResourceId": {
+          "type": "string",
+          "pattern": "^/subscriptions/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/resourceGroups/[A-Za-z0-9][A-Za-z0-9._()-]{0,88}[A-Za-z0-9_]/providers/Microsoft\\.ManagedIdentity/userAssignedIdentities/[A-Za-z0-9][A-Za-z0-9_-]{2,127}$"
+        }
+      }
     }
   },
   "$defs": {

@@ -19,14 +19,29 @@ $script:VsDropHost = 'vsdrop.microsoft.com'
 # vsdrop answers 401 with this resource and tenant in WWW-Authenticate.
 $script:VsDropResource = 'https://microsoft.onmicrosoft.com/c7d9c532-1caa-435b-b505-59ee3c539f04'
 $script:MicrosoftTenantId = '72f988bf-86f1-41af-91ab-2d7cd011db47'
+$script:AzureDevOpsResource = '499b84ac-1321-427f-aa17-267ca6975798'
+$script:AzureDevOpsHost = 'dev.azure.com'
+# Resource => tenant the token must come from; $null allows any tenant, because
+# an Azure DevOps organization can belong to any Microsoft Entra tenant.
 $script:AllowedTokenResources = @{
     'https://microsoft.onmicrosoft.com/c7d9c532-1caa-435b-b505-59ee3c539f04' = '72f988bf-86f1-41af-91ab-2d7cd011db47'
+    '499b84ac-1321-427f-aa17-267ca6975798'                                   = $null
 }
 $script:MaxRemoteFileBytes = 512MB
 $script:UnsupportedSdkPackages = [ordered]@{
     'Microsoft.DotNet.SDK.8' = '2026-11-10'
     'Microsoft.DotNet.SDK.9' = '2026-11-10'
 }
+$script:TestRunStep = 'Run the headed Playwright tests'
+# Beyond the test time limit, the VM script may wait 5 minutes for the desktop,
+# downloads the sources and gives the runner 20 minutes to archive and upload.
+$script:TestRunOverheadMinutes = 45
+# Storage Blob Data Contributor and Storage Blob Data Owner.
+$script:EvidenceWriterRoleIds = @('ba92f5b4-2d11-453d-a403-e96b0029c9fe', 'b7e6dc6d-f1e8-4753-8033-0f276bb0955b')
+$script:MaxEvidenceBytes = 2GB
+$script:MaxEvidenceExtractedBytes = 8GB
+$script:MaxEvidenceEntries = 20000
+$script:GuidPattern = '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
 
 #region Configuration
 
@@ -65,6 +80,16 @@ function Assert-Config {
         }
         if ($script:ReservedAdminNames -contains $testUser -or $script:BuiltInLocalAccountNames -contains $testUser) {
             throw "interactiveTestSession.username '$testUser' is reserved."
+        }
+    }
+
+    $evidence = Get-PropertyValue $config 'evidence'
+    if ($evidence) {
+        if (-not ($session -and $session.enabled)) {
+            throw 'evidence requires an enabled interactiveTestSession; only headed test runs upload evidence.'
+        }
+        if ($evidence.containerName.Contains('--')) {
+            throw "evidence.containerName '$($evidence.containerName)' may not contain consecutive hyphens."
         }
     }
 
@@ -357,6 +382,26 @@ function Get-InteractiveTestUsername {
     return $null
 }
 
+function Get-EvidenceTarget {
+    param([Parameter(Mandatory)][pscustomobject] $Config)
+
+    $evidence = Get-PropertyValue $Config 'evidence'
+    if (-not $evidence) {
+        return $null
+    }
+    $storageId = [string] $evidence.storageAccountResourceId
+    $identityId = [string] $evidence.identityResourceId
+    $container = [string] $evidence.containerName
+    [pscustomobject]@{
+        StorageAccountId = $storageId
+        StorageAccount   = $storageId.Split('/')[-1]
+        Container        = $container
+        ContainerScope   = "$storageId/blobServices/default/containers/$container"
+        IdentityId       = $identityId
+        IdentityName     = $identityId.Split('/')[-1]
+    }
+}
+
 function New-AzureDevVmPlan {
     [CmdletBinding()]
     param(
@@ -436,6 +481,10 @@ function New-AzureDevVmPlan {
         $warnings.Add("The local test user '$testUsername' signs in automatically whenever the VM starts, with screen locking and sleep turned off. Its password is generated on the VM and stored as the LSA secret DefaultPassword, which VM administrators can read. Anyone who reaches the VM console gets that desktop.")
         $warnings.Add('Group Policy or Intune settings such as a sign-in message or an enforced idle lock can block or end the automatic sign-in. The verification step fails if the desktop does not start.')
     }
+    $evidenceTarget = Get-EvidenceTarget -Config $Config
+    if ($evidenceTarget) {
+        $warnings.Add("Any process on the VM, including test code, can get tokens for the managed identity '$($evidenceTarget.IdentityName)' from the instance metadata service. Grant it only Storage Blob Data Contributor on the container '$($evidenceTarget.Container)'; with that role it can also read, overwrite and delete other runs' evidence in the container.")
+    }
 
     $secrets.Add([pscustomobject]@{ name = 'admin-password'; kind = 'generatedPassword' })
 
@@ -453,6 +502,10 @@ function New-AzureDevVmPlan {
         $commands.Add((New-PlanCommand -Step 'Create or update resource group' -Arguments $groupArguments))
     }
 
+    $identityArguments = @('--assign-identity', '[system]')
+    if ($evidenceTarget) {
+        $identityArguments += $evidenceTarget.IdentityId
+    }
     $vmArguments = @(
         'vm', 'create',
         '--resource-group', $Config.azure.resourceGroupName,
@@ -463,8 +516,8 @@ function New-AzureDevVmPlan {
         '--os-disk-size-gb', [string]($Config.vm.osDiskSizeGb ?? 256),
         '--admin-username', $Config.vm.adminUsername,
         '--authentication-type', 'password',
-        '--admin-password', "$($script:SecretPrefix)admin-password",
-        '--assign-identity', '[system]',
+        '--admin-password', "$($script:SecretPrefix)admin-password"
+    ) + $identityArguments + @(
         '--security-type', 'TrustedLaunch',
         '--subnet', $ids.Subnet,
         '--public-ip-address', '',
@@ -703,10 +756,33 @@ function Invoke-AzCommand {
     return $standardOutput
 }
 
+function Test-PermissionGranted {
+    param(
+        [Parameter(Mandatory)][AllowEmptyCollection()][object[]] $Permissions,
+        [Parameter(Mandatory)][string] $Action,
+        [Parameter(Mandatory)][string] $AllowProperty,
+        [Parameter(Mandatory)][string] $DenyProperty
+    )
+
+    foreach ($permission in $Permissions) {
+        $included = @(Get-PropertyValue $permission $AllowProperty) |
+            Where-Object { $_ -and $Action -like $_ } |
+            Select-Object -First 1
+        $excluded = @(Get-PropertyValue $permission $DenyProperty) |
+            Where-Object { $_ -and $Action -like $_ } |
+            Select-Object -First 1
+        if ($included -and -not $excluded) {
+            return $true
+        }
+    }
+    return $false
+}
+
 function Assert-AzureActionsAllowed {
     param(
         [Parameter(Mandatory)][string] $Scope,
-        [Parameter(Mandatory)][string[]] $RequiredActions
+        [Parameter(Mandatory)][AllowEmptyCollection()][string[]] $RequiredActions,
+        [string[]] $RequiredDataActions = @()
     )
 
     $url = "https://management.azure.com$Scope/providers/Microsoft.Authorization/permissions?api-version=2022-04-01"
@@ -716,23 +792,80 @@ function Assert-AzureActionsAllowed {
     $permissions = @($response.value)
 
     foreach ($requiredAction in $RequiredActions) {
-        $isAllowed = $false
-        foreach ($permission in $permissions) {
-            $included = @($permission.actions) |
-                Where-Object { $requiredAction -like $_ } |
-                Select-Object -First 1
-            $excluded = @($permission.notActions) |
-                Where-Object { $requiredAction -like $_ } |
-                Select-Object -First 1
-            if ($included -and -not $excluded) {
-                $isAllowed = $true
-                break
-            }
-        }
-        if (-not $isAllowed) {
+        if (-not (Test-PermissionGranted -Permissions $permissions -Action $requiredAction -AllowProperty 'actions' -DenyProperty 'notActions')) {
             throw "The signed-in identity does not have '$requiredAction' at scope '$Scope'."
         }
     }
+    foreach ($requiredDataAction in $RequiredDataActions) {
+        if (-not (Test-PermissionGranted -Permissions $permissions -Action $requiredDataAction -AllowProperty 'dataActions' -DenyProperty 'notDataActions')) {
+            throw "The signed-in identity does not have the data action '$requiredDataAction' at scope '$Scope'."
+        }
+    }
+}
+
+function Get-EvidenceIdentityPrincipalId {
+    param([Parameter(Mandatory)][pscustomobject] $EvidenceTarget)
+
+    $identity = (Invoke-AzCommand -Arguments @(
+        'identity', 'show', '--ids', $EvidenceTarget.IdentityId, '--output', 'json', '--only-show-errors'
+    )) | ConvertFrom-Json
+    $principalId = [string] (Get-PropertyValue $identity 'principalId')
+    if ($principalId -notmatch $script:GuidPattern) {
+        throw "Unable to read the principal ID of managed identity '$($EvidenceTarget.IdentityId)'."
+    }
+    return $principalId
+}
+
+function Test-ScopeCovers {
+    param(
+        [Parameter(Mandatory)][string] $AssignmentScope,
+        [Parameter(Mandatory)][string] $TargetScope
+    )
+
+    $assignment = $AssignmentScope.TrimEnd('/')
+    if ($assignment -eq '') {
+        return $true
+    }
+    return $TargetScope -ieq $assignment -or $TargetScope.StartsWith("$assignment/", [StringComparison]::OrdinalIgnoreCase)
+}
+
+function Assert-EvidenceIdentityAccess {
+    param(
+        [Parameter(Mandatory)][pscustomobject] $EvidenceTarget,
+        [Parameter(Mandatory)][string] $PrincipalId
+    )
+
+    $filter = [Uri]::EscapeDataString("principalId eq '$PrincipalId'")
+    $url = "https://management.azure.com$($EvidenceTarget.ContainerScope)/providers/Microsoft.Authorization/roleAssignments?api-version=2022-04-01&`$filter=$filter"
+    $response = Invoke-AzCommand -Arguments @(
+        'rest', '--method', 'get', '--url', $url, '--output', 'json', '--only-show-errors'
+    ) | ConvertFrom-Json
+    foreach ($assignment in @($response.value)) {
+        $properties = Get-PropertyValue $assignment 'properties'
+        if (-not $properties -or [string] (Get-PropertyValue $properties 'principalId') -ne $PrincipalId) {
+            continue
+        }
+        $roleId = ([string] (Get-PropertyValue $properties 'roleDefinitionId')).Split('/')[-1]
+        $scope = [string] (Get-PropertyValue $properties 'scope')
+        if ($script:EvidenceWriterRoleIds -contains $roleId -and
+            (Test-ScopeCovers -AssignmentScope $scope -TargetScope $EvidenceTarget.ContainerScope)) {
+            return
+        }
+    }
+    throw "Managed identity '$($EvidenceTarget.IdentityName)' has no Storage Blob Data Contributor role assignment on container '$($EvidenceTarget.Container)' or the storage account. Assign the role at the container scope '$($EvidenceTarget.ContainerScope)'. Assignments made at a management group are not detected."
+}
+
+function Assert-EvidenceTarget {
+    param([Parameter(Mandatory)][pscustomobject] $EvidenceTarget)
+
+    # The container read fails fast when the account or container is missing.
+    Invoke-AzCommand -Arguments @(
+        'rest', '--method', 'get',
+        '--url', "https://management.azure.com$($EvidenceTarget.ContainerScope)?api-version=2023-05-01",
+        '--output', 'none', '--only-show-errors'
+    ) | Out-Null
+    $principalId = Get-EvidenceIdentityPrincipalId -EvidenceTarget $EvidenceTarget
+    Assert-EvidenceIdentityAccess -EvidenceTarget $EvidenceTarget -PrincipalId $principalId
 }
 
 function Select-ConfiguredSubscription {
@@ -888,6 +1021,14 @@ function Invoke-AzurePreflight {
         'Microsoft.Network/virtualNetworks/subnets/read',
         'Microsoft.Network/virtualNetworks/subnets/join/action'
     )
+
+    $evidenceTarget = Get-EvidenceTarget -Config $Config
+    if ($evidenceTarget) {
+        Assert-AzureActionsAllowed -Scope $evidenceTarget.IdentityId -RequiredActions @(
+            'Microsoft.ManagedIdentity/userAssignedIdentities/assign/action'
+        )
+        Assert-EvidenceTarget -EvidenceTarget $evidenceTarget
+    }
 }
 
 #endregion
@@ -1129,8 +1270,16 @@ function Get-EntraAccessToken {
         [Parameter(Mandatory)][string] $TenantId
     )
 
-    if (-not $script:AllowedTokenResources.ContainsKey($Resource) -or
-        $script:AllowedTokenResources[$Resource] -cne $TenantId) {
+    # Keys are matched case-sensitively; a $null value allows any tenant.
+    $allowed = @($script:AllowedTokenResources.Keys) -ccontains $Resource
+    if ($allowed -and $TenantId -cnotmatch $script:GuidPattern) {
+        $allowed = $false
+    }
+    if ($allowed) {
+        $requiredTenant = $script:AllowedTokenResources[$Resource]
+        $allowed = $null -eq $requiredTenant -or $requiredTenant -ceq $TenantId
+    }
+    if (-not $allowed) {
         throw "Access tokens may only be requested for allowlisted resources; '$Resource' in tenant '$TenantId' is not allowed."
     }
 
@@ -1145,7 +1294,13 @@ function Get-EntraAccessToken {
     catch {
         $message = $_.Exception.Message
         if ($message -match 'AADSTS65001') {
-            throw "Microsoft Entra ID will not issue an Azure CLI token for '$Resource' because Azure CLI is not consented for that resource (AADSTS65001). Internal Visual Studio builds cannot be downloaded with Azure CLI credentials; see 'Internal Visual Studio builds' in README.md."
+            $consequence = if ($Resource -ceq $script:AzureDevOpsResource) {
+                "Azure DevOps sources cannot be read with Azure CLI credentials in this tenant; see 'Headed test runs' in README.md."
+            }
+            else {
+                "Internal Visual Studio builds cannot be downloaded with Azure CLI credentials; see 'Internal Visual Studio builds' in README.md."
+            }
+            throw "Microsoft Entra ID will not issue an Azure CLI token for '$Resource' because Azure CLI is not consented for that resource (AADSTS65001). $consequence"
         }
         if ($message -match 'AADSTS(50076|50078|50079|53003|70043|700082)|interaction_required|az login') {
             throw "Azure CLI needs a fresh sign-in for tenant '$TenantId'. Run: az login --tenant $TenantId --scope $Resource/.default`n$message"
@@ -1585,10 +1740,580 @@ function Invoke-AzureDevVmPlan {
 
 #endregion
 
+#region Headed test runs
+
+function Assert-TestRunConfig {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string] $ConfigPath)
+
+    $resolvedConfigPath = (Resolve-Path -LiteralPath $ConfigPath).Path
+    $schemaPath = Join-Path $script:BundleRoot '.agency\vm-test-run.schema.json'
+    $raw = Get-Content -LiteralPath $resolvedConfigPath -Raw
+    try {
+        $isValid = Test-Json -Json $raw -SchemaFile $schemaPath -ErrorAction Stop
+    }
+    catch {
+        throw "Test run configuration schema validation failed: $($_.Exception.Message)"
+    }
+    if (-not $isValid) {
+        throw 'Test run configuration does not conform to .agency/vm-test-run.schema.json.'
+    }
+
+    $config = $raw | ConvertFrom-Json -Depth 20
+    foreach ($name in @('projectPath', 'settingsPath')) {
+        $path = [string] (Get-PropertyValue $config.test $name)
+        if ($path -and @($path.Split('/') | Where-Object { $_ -ceq '.' -or $_ -ceq '..' }).Count -gt 0) {
+            throw "test.$name '$path' may not contain '.' or '..' segments."
+        }
+    }
+    $branch = [string] (Get-PropertyValue $config.source.ref 'branch')
+    if ($branch -and (
+            $branch.StartsWith('/') -or $branch.EndsWith('/') -or $branch.Contains('//') -or
+            $branch.Contains('..') -or $branch.EndsWith('.') -or $branch.EndsWith('.lock') -or
+            @($branch.Split('/') | Where-Object { $_.StartsWith('.') }).Count -gt 0)) {
+        throw "source.ref.branch '$branch' is not a valid Git branch name."
+    }
+    return $config
+}
+
+function ConvertTo-Base64Url {
+    param([Parameter(Mandatory)][string] $Value)
+
+    return [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($Value)).TrimEnd('=').Replace('+', '-').Replace('/', '_')
+}
+
+function Test-AzureDevOpsAuthorizationTarget {
+    param([Parameter(Mandatory)][Uri] $Uri)
+
+    return $Uri.IsAbsoluteUri -and
+        $Uri.Scheme -ceq 'https' -and
+        $Uri.Host -ceq $script:AzureDevOpsHost -and
+        $Uri.IsDefaultPort -and
+        [string]::IsNullOrEmpty($Uri.UserInfo)
+}
+
+function New-AzureDevOpsHttpClient {
+    $handler = [System.Net.Http.SocketsHttpHandler]::new()
+    $handler.AllowAutoRedirect = $false
+    $client = [System.Net.Http.HttpClient]::new($handler)
+    $client.Timeout = [TimeSpan]::FromMinutes(2)
+    return $client
+}
+
+function Get-AzureDevOpsRepositoryUri {
+    param(
+        [Parameter(Mandatory)][pscustomobject] $Source,
+        [Parameter(Mandatory)][string] $Path,
+        [System.Collections.IDictionary] $Query = [ordered]@{}
+    )
+
+    $segments = @($Source.organization, $Source.project, '_apis', 'git', 'repositories', $Source.repository) |
+        ForEach-Object { [Uri]::EscapeDataString([string] $_) }
+    $pairs = @(foreach ($key in $Query.Keys) {
+        $key + '=' + [Uri]::EscapeDataString([string] $Query[$key])
+    }) + 'api-version=7.1'
+    return [Uri] ('https://' + $script:AzureDevOpsHost + '/' + ($segments -join '/') + '/' + $Path + '?' + ($pairs -join '&'))
+}
+
+function Invoke-AzureDevOpsJsonRequest {
+    param(
+        [Parameter(Mandatory)][System.Net.Http.HttpClient] $Client,
+        [Parameter(Mandatory)][Uri] $Uri,
+        [Parameter(Mandatory)][string] $AccessToken,
+        [switch] $AllowNotFound
+    )
+
+    $target = $Uri.GetLeftPart([UriPartial]::Path)
+    if (-not (Test-AzureDevOpsAuthorizationTarget -Uri $Uri)) {
+        throw "Refusing to send the Azure DevOps access token to '$target'."
+    }
+    # Redirects are never followed: Azure DevOps answers a rejected token with
+    # a redirect or an HTML sign-in page (HTTP 203), and following it could
+    # send the request elsewhere.
+    $request = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Get, $Uri)
+    $request.Headers.Authorization = [System.Net.Http.Headers.AuthenticationHeaderValue]::new('Bearer', $AccessToken)
+    $request.Headers.Accept.Add([System.Net.Http.Headers.MediaTypeWithQualityHeaderValue]::new('application/json'))
+    $response = $Client.Send($request)
+    try {
+        $status = [int] $response.StatusCode
+        $contentType = $response.Content.Headers.ContentType
+        $mediaType = if ($contentType) { $contentType.MediaType } else { $null }
+        if ($status -eq 200 -and $mediaType -ceq 'application/json') {
+            $text = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+            return $text | ConvertFrom-Json -Depth 20
+        }
+        if ($status -eq 404 -and $AllowNotFound) {
+            return $null
+        }
+        if ($status -in @(200, 203, 401) -or ($status -ge 300 -and $status -lt 400)) {
+            throw "Azure DevOps did not accept the access token for '$target' (HTTP $status). Sign in to Azure CLI with an account that can read the repository: az login --tenant <source.tenantId>"
+        }
+        if ($status -eq 403) {
+            throw "The signed-in account may not read '$target' (HTTP 403)."
+        }
+        if ($status -eq 404) {
+            throw "'$target' was not found, or the signed-in account cannot see it (HTTP 404)."
+        }
+        throw "Request for '$target' failed with HTTP $status."
+    }
+    finally {
+        $response.Dispose()
+    }
+}
+
+function Resolve-TestRunSource {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][pscustomobject] $TestConfig,
+        [switch] $Offline
+    )
+
+    $source = $TestConfig.source
+    $branch = [string] (Get-PropertyValue $source.ref 'branch')
+    $commit = [string] (Get-PropertyValue $source.ref 'commit')
+    $repositoryName = "$($source.organization)/$($source.project)/$($source.repository)"
+    if ($Offline) {
+        if (-not $commit) {
+            throw 'An offline plan needs source.ref.commit; a branch can only be resolved online.'
+        }
+        return [pscustomobject]@{
+            organization = $source.organization
+            project      = $source.project
+            repository   = $source.repository
+            branch       = $null
+            commit       = $commit
+            verified     = $false
+        }
+    }
+
+    $token = Get-EntraAccessToken -Resource $script:AzureDevOpsResource -TenantId $source.tenantId
+    $client = New-AzureDevOpsHttpClient
+    try {
+        if ($branch) {
+            $refs = Invoke-AzureDevOpsJsonRequest -Client $client -AccessToken $token -Uri (
+                Get-AzureDevOpsRepositoryUri -Source $source -Path 'refs' -Query ([ordered]@{ filter = "heads/$branch" })
+            )
+            # The filter is a prefix match, so the exact name is required.
+            $match = @(Get-PropertyValue $refs 'value') |
+                Where-Object { [string] (Get-PropertyValue $_ 'name') -ceq "refs/heads/$branch" } |
+                Select-Object -First 1
+            if (-not $match) {
+                throw "Branch '$branch' does not exist in $repositoryName."
+            }
+            $commit = [string] (Get-PropertyValue $match 'objectId')
+            if ($commit -cnotmatch '^[0-9a-f]{40}$') {
+                throw "Azure DevOps returned an unexpected commit for branch '$branch'."
+            }
+        }
+
+        $commitInfo = Invoke-AzureDevOpsJsonRequest -Client $client -AccessToken $token -AllowNotFound -Uri (
+            Get-AzureDevOpsRepositoryUri -Source $source -Path "commits/$commit"
+        )
+        if (-not $commitInfo -or [string] (Get-PropertyValue $commitInfo 'commitId') -cne $commit) {
+            throw "Commit '$commit' does not exist in $repositoryName."
+        }
+
+        $paths = @($TestConfig.test.projectPath, (Get-PropertyValue $TestConfig.test 'settingsPath')) | Where-Object { $_ }
+        foreach ($path in $paths) {
+            $item = Invoke-AzureDevOpsJsonRequest -Client $client -AccessToken $token -AllowNotFound -Uri (
+                Get-AzureDevOpsRepositoryUri -Source $source -Path 'items' -Query ([ordered]@{
+                    path                            = "/$path"
+                    'versionDescriptor.version'     = $commit
+                    'versionDescriptor.versionType' = 'commit'
+                    '$format'                       = 'json'
+                })
+            )
+            if (-not $item -or (Get-PropertyValue $item 'isFolder')) {
+                throw "'$path' is not a file in $repositoryName at commit $commit."
+            }
+        }
+    }
+    catch {
+        throw "Unable to verify the test source in $($repositoryName): $(Hide-RuntimeSecret $_.Exception.Message)"
+    }
+    finally {
+        $client.Dispose()
+        Unregister-RuntimeSecret -Secret $token
+        $token = $null
+    }
+
+    [pscustomobject]@{
+        organization = $source.organization
+        project      = $source.project
+        repository   = $source.repository
+        branch       = if ($branch) { $branch } else { $null }
+        commit       = $commit
+        verified     = $true
+    }
+}
+
+function Assert-TestRunVmConfig {
+    param([Parameter(Mandatory)][pscustomobject] $VmConfig)
+
+    if (-not (Get-InteractiveTestUsername -Config $VmConfig)) {
+        throw 'Headed test runs need interactiveTestSession.enabled in the VM configuration.'
+    }
+    if (-not (Get-EvidenceTarget -Config $VmConfig)) {
+        throw 'Headed test runs need the evidence section in the VM configuration.'
+    }
+}
+
+function New-VmTestRunPlan {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][pscustomobject] $VmConfig,
+        [Parameter(Mandatory)][pscustomobject] $TestConfig,
+        [Parameter(Mandatory)][pscustomobject] $Source
+    )
+
+    Assert-TestRunVmConfig -VmConfig $VmConfig
+    if ($Source.commit -cnotmatch '^[0-9a-f]{40}$') {
+        throw 'The test source commit is not resolved.'
+    }
+    $username = Get-InteractiveTestUsername -Config $VmConfig
+    $evidence = Get-EvidenceTarget -Config $VmConfig
+    $ids = Get-ResourceIds -Config $VmConfig
+    $test = $TestConfig.test
+    $settingsPath = [string] (Get-PropertyValue $test 'settingsPath')
+    $filter = [string] (Get-PropertyValue $test 'filter')
+    $timeoutMinutes = [int] $test.timeoutMinutes
+
+    $commands = [System.Collections.Generic.List[object]]::new()
+    $commands.Add((New-PlanCommand -Step 'Select subscription' -Arguments @(
+        'account', 'set', '--subscription', $VmConfig.azure.subscriptionId
+    )))
+    # Run Command passes parameters on the script's command line, so values
+    # that may contain spaces, quotes or parentheses are base64url encoded.
+    $commands.Add((New-RunCommandPlanEntry -Config $VmConfig -Step $script:TestRunStep `
+        -RunCommandName 'agency-test-run' `
+        -ArtifactPath 'scripts/Invoke-PlaywrightTestRun.ps1' `
+        -Parameters @(
+            "Organization=$($Source.organization)",
+            "Project=$($Source.project)",
+            "Repository=$($Source.repository)",
+            "Commit=$($Source.commit)",
+            "ProjectPath=$($test.projectPath)",
+            "SettingsPath=$settingsPath",
+            "TestFilter=$(if ($filter) { ConvertTo-Base64Url $filter })",
+            "Browser=$($test.browser)",
+            "TimeoutMinutes=$timeoutMinutes",
+            "Username=$username",
+            "StorageAccount=$($evidence.StorageAccount)",
+            "Container=$($evidence.Container)",
+            "IdentityResourceId=$(ConvertTo-Base64Url $evidence.IdentityId)",
+            "VmName=$($VmConfig.vm.name)",
+            "RunId=$($script:RunIdToken)"
+        ) `
+        -ProtectedParameters @("AccessToken=$($script:SecretPrefix)ado-token") `
+        -TimeoutSeconds (($timeoutMinutes + $script:TestRunOverheadMinutes) * 60)))
+
+    $secrets = @([pscustomobject]@{
+        name     = 'ado-token'
+        kind     = 'entraAccessToken'
+        resource = $script:AzureDevOpsResource
+        tenantId = $TestConfig.source.tenantId
+    })
+
+    $warnings = [System.Collections.Generic.List[string]]::new()
+    $warnings.Add('The Azure DevOps access token of the signed-in Azure CLI user is requested when the run starts, sent only as a Run Command protected parameter, held in memory on the VM and discarded before the tests start. Test code never receives it.')
+    $warnings.Add("Test code runs as '$username' and can get tokens for the managed identity '$($evidence.IdentityName)' from the instance metadata service, so it can read, overwrite and delete any evidence in container '$($evidence.Container)'. Run only test code you trust.")
+    if (-not $Source.verified) {
+        $warnings.Add("Commit $($Source.commit) and the test project were not verified against Azure DevOps (offline plan).")
+    }
+
+    $bindings = [ordered]@{
+        testRun = [ordered]@{
+            source   = [ordered]@{
+                organization = $Source.organization
+                project      = $Source.project
+                repository   = $Source.repository
+                branch       = $Source.branch
+                commit       = $Source.commit
+            }
+            test     = [ordered]@{
+                projectPath    = $test.projectPath
+                settingsPath   = if ($settingsPath) { $settingsPath } else { $null }
+                filter         = if ($filter) { $filter } else { $null }
+                browser        = $test.browser
+                timeoutMinutes = $timeoutMinutes
+            }
+            username = $username
+            evidence = [ordered]@{
+                storageAccount = $evidence.StorageAccount
+                container      = $evidence.Container
+                blobPrefix     = "testruns/$($VmConfig.vm.name)/"
+            }
+        }
+    }
+
+    New-ApprovedPlanObject `
+        -ResourceId $ids.Vm `
+        -Commands $commands `
+        -ArtifactPaths @('scripts/Invoke-PlaywrightTestRun.ps1') `
+        -Secrets $secrets `
+        -Warnings $warnings.ToArray() `
+        -Bindings $bindings
+}
+
+function Invoke-VmTestRunPreflight {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][pscustomobject] $VmConfig)
+
+    Assert-TestRunVmConfig -VmConfig $VmConfig
+    $evidence = Get-EvidenceTarget -Config $VmConfig
+    $ids = Get-ResourceIds -Config $VmConfig
+    $null = Select-ConfiguredSubscription -Config $VmConfig
+
+    $vmText = Invoke-AzCommand -Arguments @(
+        'vm', 'get-instance-view',
+        '--resource-group', $VmConfig.azure.resourceGroupName,
+        '--name', $VmConfig.vm.name,
+        '--output', 'json', '--only-show-errors'
+    ) -AllowNotFound
+    if (-not $vmText) {
+        throw "VM '$($VmConfig.vm.name)' does not exist in resource group '$($VmConfig.azure.resourceGroupName)'."
+    }
+    $vm = $vmText | ConvertFrom-Json -Depth 20
+    $statuses = @(Get-PropertyValue (Get-PropertyValue $vm 'instanceView') 'statuses')
+    if (-not ($statuses | Where-Object { [string] (Get-PropertyValue $_ 'code') -ceq 'PowerState/running' })) {
+        throw "VM '$($VmConfig.vm.name)' is not running. Start it and wait for the test user's desktop before running tests."
+    }
+    $assigned = Get-PropertyValue (Get-PropertyValue $vm 'identity') 'userAssignedIdentities'
+    $assignedIds = if ($assigned) { @($assigned.psobject.Properties.Name) } else { @() }
+    if (-not ($assignedIds | Where-Object { $_ -ieq $evidence.IdentityId })) {
+        throw "Managed identity '$($evidence.IdentityName)' is not assigned to VM '$($VmConfig.vm.name)'."
+    }
+
+    Assert-EvidenceTarget -EvidenceTarget $evidence
+    Assert-AzureActionsAllowed -Scope $ids.Vm -RequiredActions @(
+        'Microsoft.Compute/virtualMachines/runCommands/write',
+        'Microsoft.Compute/virtualMachines/runCommands/read',
+        'Microsoft.Compute/virtualMachines/runCommands/delete'
+    )
+    # The evidence is downloaded with the signed-in user's own credentials.
+    Assert-AzureActionsAllowed -Scope $evidence.ContainerScope -RequiredActions @() -RequiredDataActions @(
+        'Microsoft.Storage/storageAccounts/blobServices/containers/blobs/read'
+    )
+}
+
+function Test-JsonInteger {
+    param([AllowNull()] $Value)
+
+    return $Value -is [int] -or $Value -is [long]
+}
+
+function Get-TestRunReport {
+    param(
+        [AllowNull()][AllowEmptyString()][string] $Output,
+        [Parameter(Mandatory)][string] $RunId,
+        [Parameter(Mandatory)][string] $ExpectedBlob
+    )
+
+    $line = @(([string] $Output) -split '\r?\n' | Where-Object { $_ -cmatch '^AGENCY_TESTRUN \{' }) |
+        Select-Object -Last 1
+    if (-not $line) {
+        throw 'The test run finished without reporting a result.'
+    }
+    try {
+        $report = $line.Substring('AGENCY_TESTRUN '.Length) | ConvertFrom-Json -Depth 5
+    }
+    catch {
+        throw 'The test run reported an unreadable result.'
+    }
+
+    $failedPhase = Get-PropertyValue $report 'failedPhase'
+    $checks = [ordered]@{
+        schemaVersion = (Test-JsonInteger (Get-PropertyValue $report 'schemaVersion')) -and $report.schemaVersion -eq 1
+        runId         = [string] (Get-PropertyValue $report 'runId') -ceq $RunId
+        failedPhase   = $null -eq $failedPhase -or ($failedPhase -is [string] -and @('restore', 'build', 'install', 'test') -ccontains $failedPhase)
+        exitCode      = Test-JsonInteger (Get-PropertyValue $report 'exitCode')
+        timedOut      = (Get-PropertyValue $report 'timedOut') -is [bool]
+        blob          = [string] (Get-PropertyValue $report 'blob') -ceq $ExpectedBlob
+        sha256        = [string] (Get-PropertyValue $report 'sha256') -cmatch '^[0-9a-f]{64}$'
+        bytes         = (Test-JsonInteger (Get-PropertyValue $report 'bytes')) -and $report.bytes -ge 1 -and $report.bytes -le $script:MaxEvidenceBytes
+    }
+    foreach ($counter in @('total', 'passed', 'failed')) {
+        $checks[$counter] = (Test-JsonInteger (Get-PropertyValue $report $counter)) -and $report.$counter -ge 0
+    }
+    $invalid = @($checks.Keys | Where-Object { -not $checks[$_] })
+    if ($invalid.Count -gt 0) {
+        throw "The test run reported an invalid result (fields: $($invalid -join ', '))."
+    }
+    return $report
+}
+
+function Test-EvidenceEntryName {
+    param([Parameter(Mandatory)][AllowEmptyString()][string] $Name)
+
+    if ($Name.Length -eq 0 -or $Name.Length -gt 400 -or $Name.StartsWith('/') -or $Name -match '[\x00-\x1f:*?"<>|\\]') {
+        return $false
+    }
+    $segments = $Name.TrimEnd('/').Split('/')
+    foreach ($segment in $segments) {
+        if ($segment.Length -eq 0 -or $segment -in @('.', '..') -or $segment.EndsWith('.') -or $segment.EndsWith(' ') -or
+            $segment -imatch '^(CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])(\..*)?$') {
+            return $false
+        }
+    }
+    return $true
+}
+
+function Expand-EvidenceArchive {
+    param(
+        [Parameter(Mandatory)][string] $Path,
+        [Parameter(Mandatory)][string] $Destination
+    )
+
+    # The archive is produced by the test user's session, which also runs the
+    # untrusted test code, so every entry is checked before anything is written.
+    $root = [System.IO.Path]::GetFullPath($Destination)
+    $rootPrefix = $root.TrimEnd([System.IO.Path]::DirectorySeparatorChar) + [System.IO.Path]::DirectorySeparatorChar
+    Add-Type -AssemblyName System.IO.Compression.ZipFile
+    $archive = [System.IO.Compression.ZipFile]::OpenRead($Path)
+    try {
+        $entries = @($archive.Entries)
+        if ($entries.Count -gt $script:MaxEvidenceEntries) {
+            throw "The evidence archive has more than $($script:MaxEvidenceEntries) entries."
+        }
+        $declared = 0L
+        foreach ($entry in $entries) {
+            $declared += $entry.Length
+            if (-not (Test-EvidenceEntryName -Name $entry.FullName)) {
+                throw "The evidence archive contains an unsafe entry name '$($entry.FullName)'."
+            }
+            $target = [System.IO.Path]::GetFullPath([System.IO.Path]::Combine($root, $entry.FullName.TrimEnd('/')))
+            if (-not $target.StartsWith($rootPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+                throw "The evidence archive entry '$($entry.FullName)' points outside the evidence folder."
+            }
+        }
+        if ($declared -gt $script:MaxEvidenceExtractedBytes) {
+            throw 'The evidence archive expands beyond the size limit.'
+        }
+
+        [System.IO.Directory]::CreateDirectory($root) | Out-Null
+        $written = 0L
+        $buffer = [byte[]]::new(81920)
+        foreach ($entry in $entries) {
+            $target = [System.IO.Path]::GetFullPath([System.IO.Path]::Combine($root, $entry.FullName.TrimEnd('/')))
+            if ($entry.FullName.EndsWith('/')) {
+                [System.IO.Directory]::CreateDirectory($target) | Out-Null
+                continue
+            }
+            [System.IO.Directory]::CreateDirectory([System.IO.Path]::GetDirectoryName($target)) | Out-Null
+            $entryStream = $entry.Open()
+            try {
+                $output = [System.IO.File]::Open($target, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+                try {
+                    while (($read = $entryStream.Read($buffer, 0, $buffer.Length)) -gt 0) {
+                        $written += $read
+                        if ($written -gt $script:MaxEvidenceExtractedBytes) {
+                            throw 'The evidence archive expands beyond the size limit.'
+                        }
+                        $output.Write($buffer, 0, $read)
+                    }
+                }
+                finally {
+                    $output.Dispose()
+                }
+            }
+            finally {
+                $entryStream.Dispose()
+            }
+        }
+    }
+    finally {
+        $archive.Dispose()
+    }
+}
+
+function Save-TestRunEvidence {
+    param(
+        [Parameter(Mandatory)][pscustomobject] $Plan,
+        [Parameter(Mandatory)][pscustomobject] $Report,
+        [Parameter(Mandatory)][string] $RunDirectory
+    )
+
+    $zipPath = Join-Path $RunDirectory 'evidence.zip'
+    Invoke-AzCommand -Arguments @(
+        'storage', 'blob', 'download',
+        '--account-name', $Plan.testRun.evidence.storageAccount,
+        '--container-name', $Plan.testRun.evidence.container,
+        '--name', $Report.blob,
+        '--file', $zipPath,
+        '--auth-mode', 'login',
+        '--no-progress', '--output', 'none', '--only-show-errors'
+    ) | Out-Null
+    $file = Get-Item -LiteralPath $zipPath
+    if ($file.Length -ne $Report.bytes) {
+        throw "The downloaded evidence is $($file.Length) bytes; the VM reported $($Report.bytes)."
+    }
+    $actual = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($actual -cne $Report.sha256) {
+        throw "The downloaded evidence SHA-256 '$actual' does not match '$($Report.sha256)' reported by the VM."
+    }
+    $evidenceDirectory = Join-Path $RunDirectory 'evidence'
+    Expand-EvidenceArchive -Path $zipPath -Destination $evidenceDirectory
+    return $evidenceDirectory
+}
+
+function Invoke-VmTestRunPlan {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][pscustomobject] $Plan,
+        [Parameter(Mandatory)][string] $ExpectedPlanHash,
+        [Parameter(Mandatory)][string] $EvidenceDirectory
+    )
+
+    if ($ExpectedPlanHash -cne $Plan.planHash) {
+        throw "Approval hash mismatch. Expected '$ExpectedPlanHash'; current plan is '$($Plan.planHash)'. Review the new plan before applying."
+    }
+    $evidenceRoot = [System.IO.Path]::GetFullPath($EvidenceDirectory)
+
+    $result = Invoke-ApprovedPlan -Plan $Plan -FailureDescription 'Test run stopped'
+    $blob = "$($Plan.testRun.evidence.blobPrefix)$($result.RunId)/evidence.zip"
+    $report = Get-TestRunReport -Output $result.Outputs[$script:TestRunStep] -RunId $result.RunId -ExpectedBlob $blob
+
+    $runDirectory = Join-Path $evidenceRoot $result.RunId
+    if (Test-Path -LiteralPath $runDirectory) {
+        throw "'$runDirectory' already exists."
+    }
+    New-Item -ItemType Directory -Path $runDirectory -Force | Out-Null
+    try {
+        $extracted = Save-TestRunEvidence -Plan $Plan -Report $report -RunDirectory $runDirectory
+    }
+    catch {
+        throw "The tests ran (run $($result.RunId)) but the evidence could not be retrieved from blob '$blob': $($_.Exception.Message)"
+    }
+
+    $passed = $null -eq $report.failedPhase -and -not $report.timedOut -and $report.failed -eq 0 -and $report.total -gt 0
+    [pscustomobject]@{
+        status            = if ($passed) { 'Passed' } else { 'Failed' }
+        runId             = $result.RunId
+        planHash          = $Plan.planHash
+        commit            = $Plan.testRun.source.commit
+        failedPhase       = $report.failedPhase
+        exitCode          = $report.exitCode
+        timedOut          = $report.timedOut
+        total             = $report.total
+        passed            = $report.passed
+        failed            = $report.failed
+        evidenceDirectory = $extracted
+        blob              = $blob
+        sha256            = $report.sha256
+    }
+}
+
+#endregion
+
 Export-ModuleMember -Function @(
     'Assert-Config',
     'Resolve-VisualStudioBuild',
     'New-AzureDevVmPlan',
     'Invoke-AzurePreflight',
-    'Invoke-AzureDevVmPlan'
+    'Invoke-AzureDevVmPlan',
+    'Assert-TestRunConfig',
+    'Resolve-TestRunSource',
+    'New-VmTestRunPlan',
+    'Invoke-VmTestRunPreflight',
+    'Invoke-VmTestRunPlan'
 )

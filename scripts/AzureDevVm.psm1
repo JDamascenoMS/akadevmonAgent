@@ -45,6 +45,20 @@ $script:GuidPattern = '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]
 
 #region Configuration
 
+function Assert-NotDevBoxConfig {
+    param([Parameter(Mandatory)][AllowEmptyString()][string] $Raw)
+
+    try {
+        $parsed = $Raw | ConvertFrom-Json -Depth 20
+    }
+    catch {
+        return
+    }
+    if ([string] (Get-PropertyValue $parsed 'target') -ceq 'devbox') {
+        throw 'This is a Dev Box configuration (target devbox). Use scripts/Invoke-DevBoxRun.ps1.'
+    }
+}
+
 function Assert-Config {
     [CmdletBinding()]
     param(
@@ -55,6 +69,7 @@ function Assert-Config {
     $resolvedConfigPath = (Resolve-Path -LiteralPath $ConfigPath).Path
     $schemaPath = Join-Path $script:BundleRoot '.agency\azure-dev-vm.schema.json'
     $raw = Get-Content -LiteralPath $resolvedConfigPath -Raw
+    Assert-NotDevBoxConfig -Raw $raw
 
     try {
         $isValid = Test-Json -Json $raw -SchemaFile $schemaPath -ErrorAction Stop
@@ -270,7 +285,7 @@ function New-RunCommandPlanEntry {
 }
 
 function Get-ArtifactRecord {
-    param([Parameter(Mandatory)][ValidatePattern('^scripts/[A-Za-z0-9.-]+\.ps1$')][string] $RelativePath)
+    param([Parameter(Mandatory)][ValidatePattern('^scripts/(devbox/(smoke/)?)?[A-Za-z0-9.-]+\.(ps1|md|cs|csproj|config)$')][string] $RelativePath)
 
     $path = Join-Path $script:BundleRoot $RelativePath
     [pscustomobject]@{
@@ -1749,6 +1764,7 @@ function Assert-TestRunConfig {
     $resolvedConfigPath = (Resolve-Path -LiteralPath $ConfigPath).Path
     $schemaPath = Join-Path $script:BundleRoot '.agency\vm-test-run.schema.json'
     $raw = Get-Content -LiteralPath $resolvedConfigPath -Raw
+    Assert-NotDevBoxConfig -Raw $raw
     try {
         $isValid = Test-Json -Json $raw -SchemaFile $schemaPath -ErrorAction Stop
     }
@@ -2305,6 +2321,1516 @@ function Invoke-VmTestRunPlan {
 
 #endregion
 
+#region Dev Box
+
+$script:DevBoxBase = 'C:\ProgramData\akadevmon'
+# Largest ~/powershell command proven so far is 5.9 KB; stay well below unknown service limits.
+$script:DevBoxMaxCommandLength = 7500
+$script:DevBoxChunkBytes = 1000000
+$script:DevBoxMaxEvidenceBytes = 40MB
+$script:DevBoxMaxScanBytes = 64MB
+$script:DevBoxRunIdPattern = '^\d{8}-\d{6}-[0-9a-f]{4}$'
+$script:DevBoxGroupPollSeconds = 15
+$script:DevBoxSystemScripts = [ordered]@{
+    Initialize = 'scripts/devbox/Initialize-DevBox.ps1'
+    Write      = 'scripts/devbox/Write-DevBoxFile.ps1'
+    Start      = 'scripts/devbox/Start-DevBoxRun.ps1'
+    Status     = 'scripts/devbox/Get-DevBoxRunStatus.ps1'
+    Complete   = 'scripts/devbox/Complete-DevBoxRun.ps1'
+    Read       = 'scripts/devbox/Read-DevBoxEvidence.ps1'
+}
+$script:DevBoxBinFiles = [ordered]@{
+    'Invoke-VsElevated.ps1' = 'scripts/devbox/Invoke-VsElevated.ps1'
+    'Invoke-CopilotRun.ps1' = 'scripts/devbox/Invoke-CopilotRun.ps1'
+}
+$script:DevBoxHandoffTemplate = 'scripts/devbox/HANDOFF.template.md'
+$script:DevBoxSmokeFiles = [ordered]@{
+    'smoke/AkadevmonSmoke.csproj' = 'scripts/devbox/smoke/AkadevmonSmoke.csproj'
+    'smoke/nuget.config'          = 'scripts/devbox/smoke/nuget.config'
+    'smoke/Program.cs'            = 'scripts/devbox/smoke/Program.cs'
+}
+# Must match the channel map in scripts/devbox/Invoke-VsElevated.ps1.
+$script:DevBoxChannels = @{
+    'int.main'   = @{ ChannelId = 'VisualStudio.18.int.main'; InstallationPath = 'C:\Program Files\Microsoft Visual Studio\18\IntMain' }
+    'IntPreview' = @{ ChannelId = 'VisualStudio.18.IntPreview'; InstallationPath = 'C:\Program Files\Microsoft Visual Studio\18\IntPreview' }
+}
+# Copilot CLI receives the prompt inside double quotes, so it must not contain any.
+$script:DevBoxPromptTemplate = 'You are running unattended on Dev Box {{BOX_NAME}}. runId={{RUN_ID}}. Your working directory is {{RUN_DIR}}. Read {{RUN_DIR}}\HANDOFF.md and execute it end to end without waiting for any user input, then write result.json as it describes.'
+$script:DevBoxSecretPatterns = [ordered]@{
+    'github-token'  = 'gh[opsur]_[A-Za-z0-9]{36,}'
+    'github-pat'    = 'github_pat_[A-Za-z0-9_]{60,}'
+    'jwt'           = 'eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}'
+    'sas-signature' = 'sig=[A-Za-z0-9%]{20,}'
+}
+$script:DevBoxPlaywrightFiles = [ordered]@{
+    'pw-page.png'   = '89504E47'
+    'pw-video.webm' = '1A45DFA3'
+    'pw-trace.zip'  = '504B0304'
+}
+
+function Assert-DevBoxConfig {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string] $ConfigPath)
+
+    $resolvedConfigPath = (Resolve-Path -LiteralPath $ConfigPath).Path
+    $schemaPath = Join-Path $script:BundleRoot '.agency\devbox.schema.json'
+    $raw = Get-Content -LiteralPath $resolvedConfigPath -Raw
+
+    try {
+        $isValid = Test-Json -Json $raw -SchemaFile $schemaPath -ErrorAction Stop
+    }
+    catch {
+        throw "Dev Box configuration schema validation failed: $($_.Exception.Message)"
+    }
+    if (-not $isValid) {
+        throw 'Dev Box configuration does not conform to .agency/devbox.schema.json.'
+    }
+
+    $config = $raw | ConvertFrom-Json -Depth 20
+    $tenant = ([string] $config.tenantId).ToLowerInvariant()
+    if (-not ([string] $config.devCenter.endpoint).StartsWith("https://$tenant-", [StringComparison]::Ordinal)) {
+        throw "devCenter.endpoint must be a Dev Center endpoint in tenant '$($config.tenantId)' (https://$tenant-...)."
+    }
+    $devBox = $config.devBox
+    if ((Get-PropertyValue $devBox 'createIfMissing') -eq $true -and -not (Get-PropertyValue $devBox 'pool')) {
+        throw 'devBox.pool is required when devBox.createIfMissing is true.'
+    }
+    return $config
+}
+
+function Get-DevBoxSetting {
+    param(
+        [AllowNull()] $InputObject,
+        [Parameter(Mandatory)][string] $Name,
+        [AllowNull()] $Default
+    )
+
+    $value = Get-PropertyValue $InputObject $Name
+    if ($null -eq $value) {
+        return $Default
+    }
+    return $value
+}
+
+function Get-DevBoxSha256 {
+    param([Parameter(Mandatory)][AllowEmptyCollection()][byte[]] $Bytes)
+
+    return [Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData($Bytes)).ToLowerInvariant()
+}
+
+function ConvertTo-DevBoxBytes {
+    param([Parameter(Mandatory)][AllowEmptyString()][string] $Text)
+
+    return (New-Object System.Text.UTF8Encoding($false)).GetBytes($Text)
+}
+
+function ConvertFrom-DevBoxBytes {
+    param([Parameter(Mandatory)][AllowEmptyCollection()][byte[]] $Bytes)
+
+    return [System.Text.Encoding]::UTF8.GetString($Bytes).TrimStart([char] 0xFEFF)
+}
+
+function ConvertTo-DevBoxCompressedBase64 {
+    param([Parameter(Mandatory)][AllowEmptyCollection()][byte[]] $Bytes)
+
+    $output = [System.IO.MemoryStream]::new()
+    try {
+        $gzip = [System.IO.Compression.GZipStream]::new($output, [System.IO.Compression.CompressionLevel]::SmallestSize, $true)
+        try {
+            $gzip.Write($Bytes, 0, $Bytes.Length)
+        }
+        finally {
+            $gzip.Dispose()
+        }
+        return [Convert]::ToBase64String($output.ToArray())
+    }
+    finally {
+        $output.Dispose()
+    }
+}
+
+function Assert-DevBoxScriptText {
+    param(
+        [Parameter(Mandatory)][string] $Text,
+        [Parameter(Mandatory)][string] $Name
+    )
+
+    if ($Text -match '[^\x09\x0A\x0D\x20-\x7E]') {
+        throw "$Name must be plain ASCII."
+    }
+    # The script is embedded in a single-quoted here-string.
+    if ($Text -match "(?m)^\s*'@") {
+        throw "$Name must not contain a line starting with '@."
+    }
+    $tokens = $null
+    $parseErrors = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseInput($Text, [ref] $tokens, [ref] $parseErrors)
+    if (@($parseErrors).Count -gt 0) {
+        throw "$Name does not parse: $(@($parseErrors)[0].Message)"
+    }
+    # exit would end the wrapper before it reports the end of the output.
+    $exits = $ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.ExitStatementAst] }, $true)
+    if (@($exits).Count -gt 0) {
+        throw "$Name must not use exit."
+    }
+}
+
+function ConvertTo-DevBoxCommand {
+    param(
+        [Parameter(Mandatory)][string] $ScriptText,
+        [Parameter(Mandatory)][System.Collections.IDictionary] $Arguments,
+        [Parameter(Mandatory)][string] $Name
+    )
+
+    Assert-DevBoxScriptText -Text $ScriptText -Name $Name
+    $pairs = foreach ($key in $Arguments.Keys) {
+        $value = [string] $Arguments[$key]
+        if ([string] $key -cnotmatch '^[A-Za-z][A-Za-z0-9]{0,40}$') {
+            throw "'$key' is not a valid argument name for $Name."
+        }
+        if ($value -cnotmatch '^[A-Za-z0-9+/=._,;-]*$') {
+            throw "Argument '$key' for $Name contains characters that are not allowed."
+        }
+        "'$key'='$value'"
+    }
+    # Every output line is numbered, because Dev Center can return long logs out of order,
+    # and the last line proves that the log is complete.
+    $wrapper = @(
+        "`$ErrorActionPreference='Stop'; `$akLine=0; `$akFailed=`$false; `$akArgs=@{ $(@($pairs) -join '; ') }"
+        "try { `$akScript=[scriptblock]::Create(@'"
+        $ScriptText.Replace("`r`n", "`n").TrimEnd("`n")
+        "'@); & `$akScript @akArgs *>&1 | ForEach-Object { [string]`$_ -split '\r?\n' } | ForEach-Object { 'L{0:D6}:{1}' -f `$akLine,`$_; `$akLine++ } }"
+        "catch { 'L{0:D6}:AKADEVMON_ERROR={1}' -f `$akLine,(`$_.Exception.Message -replace '\s+',' '); `$akLine++; `$akFailed=`$true }"
+        "'L{0:D6}:AKADEVMON_END' -f `$akLine"
+        'if ($akFailed) { exit 1 }'
+    ) -join "`n"
+    $encoded = ConvertTo-DevBoxCompressedBase64 -Bytes (ConvertTo-DevBoxBytes -Text $wrapper)
+    $command = "`$b=[Convert]::FromBase64String('$encoded');`$ms=New-Object IO.MemoryStream(,`$b);`$gz=New-Object IO.Compression.GZipStream(`$ms,[IO.Compression.CompressionMode]::Decompress);`$sr=New-Object IO.StreamReader(`$gz);Invoke-Expression `$sr.ReadToEnd()"
+    if ($command.Length -gt $script:DevBoxMaxCommandLength) {
+        throw "The $Name command is $($command.Length) characters; the limit is $($script:DevBoxMaxCommandLength)."
+    }
+    return $command
+}
+
+function ConvertFrom-DevBoxTaskLog {
+    param([AllowNull()][AllowEmptyString()][string] $Raw)
+
+    $text = if ($null -eq $Raw) { '' } else { $Raw }
+    # Azure CLI prints the log as a JSON string; fall back to the raw text otherwise.
+    $candidates = [System.Collections.Generic.List[string]]::new()
+    $candidates.Add($text.Trim())
+    $start = $text.IndexOf('"[', [StringComparison]::Ordinal)
+    if ($start -gt 0) {
+        $candidates.Add($text.Substring($start).Trim())
+    }
+    foreach ($candidate in $candidates) {
+        if (-not $candidate.StartsWith('"', [StringComparison]::Ordinal)) {
+            continue
+        }
+        try {
+            $document = [System.Text.Json.JsonDocument]::Parse($candidate)
+            try {
+                if ($document.RootElement.ValueKind -eq [System.Text.Json.JsonValueKind]::String) {
+                    $text = $document.RootElement.GetString()
+                    break
+                }
+            }
+            finally {
+                $document.Dispose()
+            }
+        }
+        catch [System.Text.Json.JsonException] {
+            continue
+        }
+    }
+
+    $numbered = @{}
+    $other = [System.Collections.Generic.List[string]]::new()
+    $exitCode = $null
+    foreach ($rawLine in $text.Split("`n")) {
+        $line = $rawLine.TrimEnd("`r") -replace '^\[[^\]]+\] ?', ''
+        if ($line -cmatch '^L(\d{6}):(.*)$') {
+            $number = [int] $Matches[1]
+            if (-not $numbered.ContainsKey($number)) {
+                $numbered[$number] = $Matches[2]
+            }
+            continue
+        }
+        if ($line -cmatch 'Command exited with code (-?\d+)') {
+            $exitCode = [int] $Matches[1]
+            continue
+        }
+        if ($line.Trim().Length -gt 0 -and -not $line.StartsWith('Running command', [StringComparison]::Ordinal)) {
+            $other.Add($line)
+        }
+    }
+
+    $keys = @($numbered.Keys | Sort-Object)
+    $lines = @($keys | ForEach-Object { $numbered[$_] })
+    $contiguous = $keys.Count -gt 0 -and $keys[0] -eq 0 -and $keys[-1] -eq $keys.Count - 1
+    $ended = $contiguous -and $lines[-1] -ceq 'AKADEVMON_END'
+    if ($ended) {
+        $lines = @($lines | Select-Object -SkipLast 1)
+    }
+    $errorLine = @($lines | Where-Object { $_.StartsWith('AKADEVMON_ERROR=', [StringComparison]::Ordinal) } | Select-Object -First 1)
+    [pscustomobject]@{
+        ExitCode = $exitCode
+        Ended    = [bool] $ended
+        Lines    = [string[]] $lines
+        Error    = if ($errorLine.Count -gt 0) { $errorLine[0].Substring('AKADEVMON_ERROR='.Length) } else { $null }
+        Other    = [string[]] $other.ToArray()
+    }
+}
+
+function Wait-DevBoxInterval {
+    param([Parameter(Mandatory)][int] $Seconds)
+
+    Start-Sleep -Seconds $Seconds
+}
+
+function Get-DevBoxOutputValue {
+    param(
+        [AllowNull()][AllowEmptyCollection()][string[]] $Lines,
+        [Parameter(Mandatory)][string] $Key
+    )
+
+    $prefix = "$Key="
+    foreach ($line in @($Lines)) {
+        if ($null -ne $line -and $line.StartsWith($prefix, [StringComparison]::Ordinal)) {
+            return $line.Substring($prefix.Length)
+        }
+    }
+    return $null
+}
+
+function New-DevBoxContext {
+    param(
+        [Parameter(Mandatory)][string] $Endpoint,
+        [Parameter(Mandatory)][string] $Project,
+        [Parameter(Mandatory)][string] $DevBoxName,
+        [Parameter(Mandatory)][int] $TaskMinutes
+    )
+
+    [pscustomobject]@{
+        Endpoint         = $Endpoint
+        Project          = $Project
+        DevBoxName       = $DevBoxName
+        TaskMinutes      = $TaskMinutes
+        HostDirectory    = $null
+        PrivateDirectory = $null
+    }
+}
+
+function Get-DevBoxArgument {
+    param(
+        [Parameter(Mandatory)][pscustomobject] $Context,
+        [switch] $CustomizationGroup
+    )
+
+    $nameArguments = if ($CustomizationGroup) { @('--dev-box-name', $Context.DevBoxName) } else { @('--name', $Context.DevBoxName) }
+    return @('--endpoint', $Context.Endpoint, '--project', $Context.Project) + $nameArguments + @('--user-id', 'me')
+}
+
+function Invoke-DevBoxTaskGroup {
+    param(
+        [Parameter(Mandatory)][pscustomobject] $Context,
+        [Parameter(Mandatory)][ValidatePattern('^akadevmon-[0-9a-z-]{1,53}$', Options = 'None')][string] $Name,
+        [Parameter(Mandatory)][object[]] $Tasks,
+        [switch] $NoLog
+    )
+
+    $taskList = @(foreach ($task in $Tasks) {
+            if ([string] $task.displayName -cnotmatch '^[a-z][a-z0-9-]{0,40}$') {
+                throw "'$($task.displayName)' is not a valid task name."
+            }
+            if ($task.command.Length -gt $script:DevBoxMaxCommandLength) {
+                throw "The $($task.displayName) command is too long."
+            }
+            [ordered]@{
+                name        = '~/powershell'
+                displayName = [string] $task.displayName
+                runAs       = 'System'
+                parameters  = [ordered]@{ command = [string] $task.command }
+            }
+        })
+    $groupArguments = Get-DevBoxArgument -Context $Context -CustomizationGroup
+    $tasksFile = Write-PrivateFile -Directory $Context.PrivateDirectory -Name "$Name.json" -Content (ConvertTo-Json -InputObject $taskList -Depth 5)
+    try {
+        $null = Invoke-AzCommand -Arguments (@('devcenter', 'dev', 'customization-group', 'create') + $groupArguments +
+            @('--name', $Name, '--tasks', "@$tasksFile", '--output', 'none', '--only-show-errors'))
+    }
+    finally {
+        Remove-Item -LiteralPath $tasksFile -Force -ErrorAction SilentlyContinue
+    }
+
+    $limit = [int] [Math]::Ceiling(($Context.TaskMinutes * 60 + 900) / $script:DevBoxGroupPollSeconds)
+    $status = ''
+    $group = $null
+    for ($attempt = 1; $attempt -le $limit; $attempt++) {
+        Wait-DevBoxInterval -Seconds $script:DevBoxGroupPollSeconds
+        $group = Invoke-AzCommand -Arguments (@('devcenter', 'dev', 'customization-group', 'show') + $groupArguments +
+            @('--name', $Name, '--output', 'json', '--only-show-errors')) | ConvertFrom-Json -Depth 20
+        $status = [string] (Get-PropertyValue $group 'status')
+        if ($status -in @('Succeeded', 'Failed', 'ValidationFailed')) {
+            break
+        }
+        if ($status -like 'WaitingFor*') {
+            throw "Customization group '$Name' is $status. Connect to Dev Box '$($Context.DevBoxName)' once, disconnect without signing out, then run apply again."
+        }
+    }
+    if ($status -notin @('Succeeded', 'Failed', 'ValidationFailed')) {
+        throw "Customization group '$Name' did not finish within $($Context.TaskMinutes + 15) minutes (status '$status')."
+    }
+    if ($status -ceq 'ValidationFailed') {
+        throw "Dev Center rejected customization group '$Name' (ValidationFailed)."
+    }
+
+    $groupTasks = @(Get-PropertyValue $group 'tasks')
+    if ($groupTasks.Count -ne $taskList.Count) {
+        throw "Customization group '$Name' has $($groupTasks.Count) tasks; expected $($taskList.Count)."
+    }
+    $results = [ordered]@{}
+    $notRun = [System.Collections.Generic.List[string]]::new()
+    for ($index = 0; $index -lt $taskList.Count; $index++) {
+        $displayName = $taskList[$index].displayName
+        $matching = @($groupTasks | Where-Object { [string] (Get-PropertyValue $_ 'displayName') -ceq $displayName })
+        $groupTask = if ($matching.Count -eq 1) { $matching[0] } else { $groupTasks[$index] }
+        $taskId = [string] (Get-PropertyValue $groupTask 'id')
+        if ($taskId -cnotmatch '^[A-Za-z0-9._-]{1,100}$') {
+            throw "Customization group '$Name' returned an unexpected task ID for $displayName."
+        }
+        $taskStatus = [string] (Get-PropertyValue $groupTask 'status')
+        if ($taskStatus -and $taskStatus -notin @('Succeeded', 'Failed')) {
+            $notRun.Add("$displayName ($taskStatus)")
+            continue
+        }
+
+        $log = $null
+        for ($try = 1; $try -le 8; $try++) {
+            $raw = Invoke-AzCommand -Arguments (@('devcenter', 'dev', 'customization-task', 'show-logs') + $groupArguments +
+                @('--customization-group-name', $Name, '--customization-task-id', $taskId, '--only-show-errors'))
+            $log = ConvertFrom-DevBoxTaskLog -Raw $raw
+            if ($null -ne $log.ExitCode -and $log.Ended) {
+                break
+            }
+            if ($try -lt 8) {
+                Wait-DevBoxInterval -Seconds 10
+            }
+        }
+        if (-not $NoLog -and $Context.HostDirectory) {
+            $logText = @("# $Name $displayName exit=$($log.ExitCode) ended=$($log.Ended)") + $log.Lines + $log.Other
+            [System.IO.File]::WriteAllText((Join-Path $Context.HostDirectory "$Name-$displayName.log"),
+                (Hide-RuntimeSecret ($logText -join "`n")), (New-Object System.Text.UTF8Encoding($false)))
+        }
+        if ($log.Error) {
+            throw "$displayName failed on the Dev Box: $(Hide-RuntimeSecret $log.Error)"
+        }
+        if (-not $log.Ended -or $null -eq $log.ExitCode) {
+            throw "The log of $displayName in customization group '$Name' is incomplete (status '$status', exit code '$($log.ExitCode)')."
+        }
+        if ($log.ExitCode -ne 0 -or ($taskStatus -and $taskStatus -cne 'Succeeded')) {
+            throw "$displayName failed on the Dev Box (exit code $($log.ExitCode), status '$taskStatus')."
+        }
+        $results[$displayName] = $log.Lines
+    }
+    if ($notRun.Count -gt 0) {
+        throw "Customization group '$Name' did not run: $($notRun -join ', ')."
+    }
+    if ($status -cne 'Succeeded') {
+        throw "Customization group '$Name' ended with status '$status'."
+    }
+    return $results
+}
+
+function Get-DevBoxState {
+    param([Parameter(Mandatory)][pscustomobject] $Context)
+
+    try {
+        $text = Invoke-AzCommand -AllowNotFound -Arguments (@('devcenter', 'dev', 'dev-box', 'show') + (Get-DevBoxArgument -Context $Context) +
+            @('--output', 'json', '--only-show-errors'))
+    }
+    catch {
+        if ($_.Exception.Message -match '(?i)\b(Resource|DevBox)?NotFound\b|\b404\b') {
+            return $null
+        }
+        throw
+    }
+    if ([string]::IsNullOrWhiteSpace($text)) {
+        return $null
+    }
+    return $text | ConvertFrom-Json -Depth 20
+}
+
+function Start-DevBoxIfNeeded {
+    param(
+        [Parameter(Mandatory)][pscustomobject] $Context,
+        [Parameter(Mandatory)][pscustomobject] $Plan
+    )
+
+    $created = $false
+    $started = $false
+    $box = Get-DevBoxState -Context $Context
+    if ($null -eq $box) {
+        if (-not $Plan.devBox.createIfMissing) {
+            throw "Dev Box '$($Context.DevBoxName)' does not exist in project '$($Context.Project)' for the signed-in user."
+        }
+        Write-Information "Creating Dev Box $($Context.DevBoxName) in pool $($Plan.devBox.pool)."
+        $null = Invoke-AzCommand -Arguments (@('devcenter', 'dev', 'dev-box', 'create') + (Get-DevBoxArgument -Context $Context) +
+            @('--pool', $Plan.devBox.pool, '--output', 'none', '--only-show-errors'))
+        $created = $true
+        $box = Get-DevBoxState -Context $Context
+        if ($null -eq $box) {
+            throw "Dev Box '$($Context.DevBoxName)' was not found after it was created."
+        }
+    }
+    $provisioning = [string] (Get-PropertyValue $box 'provisioningState')
+    if ($provisioning -notin @('Succeeded', 'ProvisionedWithWarning')) {
+        throw "Dev Box '$($Context.DevBoxName)' is not ready (provisioning state '$provisioning')."
+    }
+    $power = [string] (Get-PropertyValue $box 'powerState')
+    if ($power -cne 'Running') {
+        Write-Information "Starting Dev Box $($Context.DevBoxName) (power state $power)."
+        $null = Invoke-AzCommand -Arguments (@('devcenter', 'dev', 'dev-box', 'start') + (Get-DevBoxArgument -Context $Context) +
+            @('--output', 'none', '--only-show-errors'))
+        $started = $true
+        $box = Get-DevBoxState -Context $Context
+        $power = [string] (Get-PropertyValue $box 'powerState')
+        if ($power -cne 'Running') {
+            throw "Dev Box '$($Context.DevBoxName)' did not start (power state '$power')."
+        }
+    }
+    [pscustomobject]@{ Created = $created; Started = $started }
+}
+
+function Assert-DevBoxGitHubToken {
+    param(
+        [Parameter(Mandatory)][AllowEmptyString()][string] $Token,
+        [Parameter(Mandatory)][string] $Source
+    )
+
+    if ($Token.StartsWith('ghp_', [StringComparison]::Ordinal)) {
+        throw "The GitHub token from $Source is a classic personal access token (ghp_), which Copilot CLI does not accept. Sign in with 'gh auth login', or use a fine-grained token (github_pat_)."
+    }
+    if ($Token -cnotmatch '^(gho_|ghu_|github_pat_)[A-Za-z0-9_]+$' -or $Token.Length -gt 300) {
+        throw "The GitHub token from $Source is not an OAuth (gho_), GitHub App user (ghu_) or fine-grained (github_pat_) token."
+    }
+}
+
+function Get-DevBoxGitHubToken {
+    $token = $null
+    $source = $null
+    foreach ($name in @('COPILOT_GITHUB_TOKEN', 'GH_TOKEN', 'GITHUB_TOKEN')) {
+        $value = [Environment]::GetEnvironmentVariable($name)
+        if (-not [string]::IsNullOrWhiteSpace($value)) {
+            $token = $value.Trim()
+            $source = "environment variable $name"
+            break
+        }
+    }
+    if (-not $token) {
+        $gh = Get-Command -Name 'gh' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if (-not $gh) {
+            throw 'No GitHub token for Copilot CLI: set COPILOT_GITHUB_TOKEN, or install GitHub CLI and run gh auth login.'
+        }
+        $PSNativeCommandUseErrorActionPreference = $false
+        $output = @(& $gh.Source auth token 2>$null)
+        if ($LASTEXITCODE -ne 0 -or $output.Count -eq 0) {
+            throw "'gh auth token' failed. Run gh auth login."
+        }
+        $token = ([string] $output[0]).Trim()
+        $source = 'gh auth token'
+    }
+    Assert-DevBoxGitHubToken -Token $token -Source $source
+    Register-RuntimeSecret -Secret $token
+    [pscustomobject]@{ Token = $token; Source = $source }
+}
+
+function Protect-DevBoxToken {
+    param(
+        [Parameter(Mandatory)][string] $PublicKeyXml,
+        [Parameter(Mandatory)][string] $Token
+    )
+
+    if ($PublicKeyXml -cnotmatch '^<RSAKeyValue><Modulus>[A-Za-z0-9+/]{512}</Modulus><Exponent>[A-Za-z0-9+/]{4}</Exponent></RSAKeyValue>$') {
+        throw 'The Dev Box did not return an RSA-3072 public key.'
+    }
+    $rsa = [System.Security.Cryptography.RSA]::Create()
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes($Token)
+    try {
+        $rsa.FromXmlString($PublicKeyXml)
+        if ($rsa.KeySize -ne 3072) {
+            throw 'The Dev Box key is not an RSA-3072 key.'
+        }
+        return [Convert]::ToBase64String($rsa.Encrypt($bytes, [System.Security.Cryptography.RSAEncryptionPadding]::OaepSHA1))
+    }
+    finally {
+        [Array]::Clear($bytes, 0, $bytes.Length)
+        $rsa.Dispose()
+    }
+}
+
+function Read-VsDropBytes {
+    param(
+        [Parameter(Mandatory)][string] $Uri,
+        [Parameter(Mandatory)][string] $AccessToken,
+        [Parameter(Mandatory)][long] $MaxBytes
+    )
+
+    $client = New-VsDropHttpClient
+    try {
+        $response = Send-VsDropRequest -Client $client -Uri $Uri -AccessToken $AccessToken
+        try {
+            $stream = $response.Content.ReadAsStream()
+            $buffer = [System.IO.MemoryStream]::new()
+            try {
+                $chunk = [byte[]]::new(81920)
+                while (($read = $stream.Read($chunk, 0, $chunk.Length)) -gt 0) {
+                    if ($buffer.Length + $read -gt $MaxBytes) {
+                        throw "'$Uri' is larger than $($MaxBytes / 1MB) MB."
+                    }
+                    $buffer.Write($chunk, 0, $read)
+                }
+                return , $buffer.ToArray()
+            }
+            finally {
+                $buffer.Dispose()
+                $stream.Dispose()
+            }
+        }
+        finally {
+            $response.Dispose()
+        }
+    }
+    finally {
+        $client.Dispose()
+    }
+}
+
+function Get-ChannelManifestBuildVersion {
+    param(
+        [Parameter(Mandatory)][byte[]] $Bytes,
+        [Parameter(Mandatory)][int] $MajorVersion
+    )
+
+    $data = $Bytes
+    if ($data.Length -ge 2 -and $data[0] -eq 0x1f -and $data[1] -eq 0x8b) {
+        $compressed = [System.IO.MemoryStream]::new($data)
+        $gzip = [System.IO.Compression.GZipStream]::new($compressed, [System.IO.Compression.CompressionMode]::Decompress)
+        $output = [System.IO.MemoryStream]::new()
+        try {
+            $gzip.CopyTo($output)
+            $data = $output.ToArray()
+        }
+        finally {
+            $output.Dispose()
+            $gzip.Dispose()
+            $compressed.Dispose()
+        }
+    }
+    try {
+        $document = [System.Text.Json.JsonDocument]::Parse((ConvertFrom-DevBoxBytes -Bytes $data))
+    }
+    catch {
+        throw 'The Visual Studio channel manifest is not JSON.'
+    }
+    try {
+        $version = $null
+        $info = [System.Text.Json.JsonElement]::new()
+        $buildVersion = [System.Text.Json.JsonElement]::new()
+        if ($document.RootElement.ValueKind -eq [System.Text.Json.JsonValueKind]::Object -and
+            $document.RootElement.TryGetProperty('info', [ref] $info) -and
+            $info.ValueKind -eq [System.Text.Json.JsonValueKind]::Object -and
+            $info.TryGetProperty('buildVersion', [ref] $buildVersion) -and
+            $buildVersion.ValueKind -eq [System.Text.Json.JsonValueKind]::String) {
+            $version = $buildVersion.GetString()
+        }
+    }
+    finally {
+        $document.Dispose()
+    }
+    if ($version -cnotmatch '^\d{1,5}\.\d{1,5}\.\d{1,6}\.\d{1,6}$' -or ([version] $version).Major -ne $MajorVersion) {
+        throw "The Visual Studio channel manifest has no Visual Studio $MajorVersion info.buildVersion."
+    }
+    return $version
+}
+
+function Resolve-DevBoxVisualStudioTarget {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][pscustomobject] $Config,
+        [switch] $Offline
+    )
+
+    $visualStudio = Get-PropertyValue $Config 'visualStudio'
+    if ($null -eq $visualStudio) {
+        return $null
+    }
+    $minimum = [string] (Get-DevBoxSetting $visualStudio 'minimumVersion' 'latest')
+    if ($minimum -cne 'latest') {
+        return [pscustomobject]@{
+            minimumVersion  = $minimum
+            source          = 'pinned'
+            channelManifest = $null
+            dropCommit      = $null
+            dropId          = $null
+        }
+    }
+    if ($Offline) {
+        throw "visualStudio.minimumVersion 'latest' can only be resolved online. Plan without -Offline, or pin minimumVersion (for example 18.15.12503.192)."
+    }
+
+    $majorVersion = [int] $visualStudio.majorVersion
+    $channel = [string] $visualStudio.channel
+    $edition = [string] $visualStudio.edition
+    $aka = Get-InternalVisualStudioAkaUri -MajorVersion $majorVersion -Channel $channel
+    $drop = ConvertFrom-VsDropUri -Kind ChannelManifest -Uri (Get-HttpRedirectLocation -Uri $aka.ChannelManifest) `
+        -MajorVersion $majorVersion -Channel $channel -Edition $edition
+    $manifestUri = (Get-InternalVisualStudioUri -MajorVersion $majorVersion -Channel $channel -Edition $edition `
+            -DropCommit $drop.DropCommit -DropId $drop.DropId).ChannelManifest
+    $token = $null
+    try {
+        $token = Get-EntraAccessToken -Resource $script:VsDropResource -TenantId $script:MicrosoftTenantId
+        $bytes = Read-VsDropBytes -Uri $manifestUri -AccessToken $token -MaxBytes 16MB
+    }
+    catch {
+        throw "Unable to read the Visual Studio $majorVersion $channel channel manifest ($($drop.DropId)): $(Hide-RuntimeSecret $_.Exception.Message)"
+    }
+    finally {
+        Unregister-RuntimeSecret -Secret $token
+        $token = $null
+    }
+    [pscustomobject]@{
+        minimumVersion  = Get-ChannelManifestBuildVersion -Bytes $bytes -MajorVersion $majorVersion
+        source          = 'latest'
+        channelManifest = $manifestUri
+        dropCommit      = $drop.DropCommit
+        dropId          = $drop.DropId
+    }
+}
+
+function Format-DevBoxTemplate {
+    param(
+        [Parameter(Mandatory)][string] $Text,
+        [Parameter(Mandatory)][System.Collections.IDictionary] $Values,
+        [string] $RunId
+    )
+
+    $result = $Text
+    $allValues = [ordered]@{}
+    foreach ($key in $Values.Keys) {
+        $allValues[$key] = [string] $Values[$key]
+    }
+    if ($RunId) {
+        if ($RunId -cnotmatch $script:DevBoxRunIdPattern) {
+            throw "'$RunId' is not a run ID."
+        }
+        $allValues['RUN_ID'] = $RunId
+        $allValues['RUN_DIR'] = "$($script:DevBoxBase)\runs\$RunId"
+    }
+    foreach ($key in $allValues.Keys) {
+        $result = $result.Replace("{{$key}}", $allValues[$key])
+    }
+    $allowed = if ($RunId) { @() } else { @('{{RUN_ID}}', '{{RUN_DIR}}') }
+    foreach ($match in [regex]::Matches($result, '\{\{[^}]*\}\}')) {
+        if ($allowed -cnotcontains $match.Value) {
+            throw "The template has an unknown placeholder $($match.Value)."
+        }
+    }
+    if ($RunId -and $result.Contains('{{')) {
+        throw 'The template still has a placeholder.'
+    }
+    return $result
+}
+
+function Format-DevBoxHandoff {
+    param(
+        [Parameter(Mandatory)][string] $Template,
+        [Parameter(Mandatory)][pscustomobject] $Plan,
+        [string] $RunId
+    )
+
+    $text = $Template.TrimStart([char] 0xFEFF).Replace("`r`n", "`n")
+    $begin = "<!-- VS:BEGIN -->`n"
+    $end = "<!-- VS:END -->`n"
+    $beginIndex = $text.IndexOf($begin, [StringComparison]::Ordinal)
+    $endIndex = $text.IndexOf($end, [StringComparison]::Ordinal)
+    if ($beginIndex -lt 0 -or $endIndex -lt $beginIndex -or
+        $text.IndexOf($begin, $beginIndex + 1, [StringComparison]::Ordinal) -ge 0 -or
+        $text.IndexOf($end, $endIndex + 1, [StringComparison]::Ordinal) -ge 0) {
+        throw 'The handoff template must have exactly one Visual Studio section.'
+    }
+    $visualStudio = $Plan.visualStudio
+    if ($visualStudio) {
+        $text = $text.Remove($endIndex, $end.Length).Remove($beginIndex, $begin.Length)
+    }
+    else {
+        $text = $text.Substring(0, $beginIndex) + "## Steps 1 and 2: Visual Studio`n`nNot part of this run. Skip to Step 3.`n" +
+            $text.Substring($endIndex + $end.Length)
+    }
+    $values = [ordered]@{
+        BOX_NAME          = $Plan.devBox.name
+        RUN_MINUTES       = $Plan.timeouts.runMinutes
+        SMOKE_URL         = $Plan.playwright.smokeUrl
+        VS_CHANNEL        = if ($visualStudio) { $visualStudio.channel } else { 'none' }
+        VS_CHANNEL_ID     = if ($visualStudio) { $visualStudio.channelId } else { 'none' }
+        VS_PRODUCT_ID     = if ($visualStudio) { $visualStudio.productId } else { 'none' }
+        VS_INSTALL_PATH   = if ($visualStudio) { $visualStudio.installationPath } else { 'none' }
+        VS_MIN_VERSION    = if ($visualStudio) { $visualStudio.minimumVersion } else { 'none' }
+        VS_COMPONENT_LIST = if ($visualStudio) { (@($visualStudio.components) | ForEach-Object { "``$_``" }) -join ', ' } else { 'none' }
+        VS_MAX_ATTEMPTS   = if ($visualStudio) { $visualStudio.maxAttempts } else { 0 }
+    }
+    return Format-DevBoxTemplate -Text $text -Values $values -RunId $RunId
+}
+
+function Format-DevBoxPrompt {
+    param(
+        [Parameter(Mandatory)][pscustomobject] $Plan,
+        [string] $RunId
+    )
+
+    $prompt = Format-DevBoxTemplate -Text $script:DevBoxPromptTemplate -Values ([ordered]@{ BOX_NAME = $Plan.devBox.name }) -RunId $RunId
+    if ($prompt.Contains('"')) {
+        throw 'The Copilot prompt must not contain double quotes.'
+    }
+    return $prompt
+}
+
+function Get-DevBoxArtifactContent {
+    param([Parameter(Mandatory)][pscustomobject] $Plan)
+
+    $contents = @{}
+    foreach ($artifact in $Plan.artifacts) {
+        $bytes = [System.IO.File]::ReadAllBytes((Join-Path $script:BundleRoot $artifact.path))
+        if ((Get-DevBoxSha256 -Bytes $bytes) -cne $artifact.sha256) {
+            throw "'$($artifact.path)' changed after the plan was generated. Generate and review a new plan."
+        }
+        $contents[$artifact.path] = $bytes
+    }
+    return $contents
+}
+
+function Get-DevBoxRunFile {
+    param(
+        [Parameter(Mandatory)][pscustomobject] $Plan,
+        [Parameter(Mandatory)][hashtable] $Contents,
+        [Parameter(Mandatory)][string] $RunId
+    )
+
+    $files = [System.Collections.Generic.List[object]]::new()
+    foreach ($name in $script:DevBoxBinFiles.Keys) {
+        $bytes = $Contents[$script:DevBoxBinFiles[$name]]
+        $files.Add([pscustomobject]@{ Destination = 'bin'; Name = $name; Bytes = $bytes; Sha256 = Get-DevBoxSha256 -Bytes $bytes })
+    }
+    $template = ConvertFrom-DevBoxBytes -Bytes $Contents[$script:DevBoxHandoffTemplate]
+    if ((Get-DevBoxSha256 -Bytes (ConvertTo-DevBoxBytes -Text (Format-DevBoxHandoff -Template $template -Plan $Plan))) -cne $Plan.handoffSha256) {
+        throw 'The handoff does not match the plan. Generate and review a new plan.'
+    }
+    $generated = [ordered]@{
+        'HANDOFF.md' = Format-DevBoxHandoff -Template $template -Plan $Plan -RunId $RunId
+        'prompt.txt' = Format-DevBoxPrompt -Plan $Plan -RunId $RunId
+    }
+    foreach ($name in $generated.Keys) {
+        $bytes = ConvertTo-DevBoxBytes -Text $generated[$name]
+        $files.Add([pscustomobject]@{ Destination = 'run'; Name = $name; Bytes = $bytes; Sha256 = Get-DevBoxSha256 -Bytes $bytes })
+    }
+    foreach ($name in $script:DevBoxSmokeFiles.Keys) {
+        $bytes = $Contents[$script:DevBoxSmokeFiles[$name]]
+        $files.Add([pscustomobject]@{ Destination = 'run'; Name = $name; Bytes = $bytes; Sha256 = Get-DevBoxSha256 -Bytes $bytes })
+    }
+    return $files.ToArray()
+}
+
+function Get-DevBoxScriptText {
+    param(
+        [Parameter(Mandatory)][hashtable] $Contents,
+        [Parameter(Mandatory)][string] $Key
+    )
+
+    return ConvertFrom-DevBoxBytes -Bytes $Contents[$script:DevBoxSystemScripts[$Key]]
+}
+
+function New-DevBoxStageTask {
+    param(
+        [Parameter(Mandatory)][hashtable] $Contents,
+        [Parameter(Mandatory)][object[]] $Files,
+        [Parameter(Mandatory)][string] $RunId
+    )
+
+    $writeScript = Get-DevBoxScriptText -Contents $Contents -Key 'Write'
+    $index = 0
+    foreach ($file in $Files) {
+        $index++
+        $arguments = [ordered]@{ Destination = $file.Destination }
+        if ($file.Destination -ceq 'run') {
+            $arguments['RunId'] = $RunId
+        }
+        $arguments['Name'] = $file.Name
+        $arguments['Sha256'] = $file.Sha256
+        $arguments['Data'] = ConvertTo-DevBoxCompressedBase64 -Bytes $file.Bytes
+        [pscustomobject]@{
+            displayName = "write-$index"
+            file        = $file
+            command     = ConvertTo-DevBoxCommand -ScriptText $writeScript -Arguments $arguments -Name "write $($file.Destination)/$($file.Name)"
+        }
+    }
+}
+
+function Get-DevBoxStartArgument {
+    param(
+        [Parameter(Mandatory)][pscustomobject] $Plan,
+        [Parameter(Mandatory)][object[]] $Files,
+        [Parameter(Mandatory)][string] $RunId,
+        [Parameter(Mandatory)][string] $EncryptedToken
+    )
+
+    $arguments = [ordered]@{
+        RunId          = $RunId
+        CliVersion     = $Plan.copilotCli.version
+        ExpectedFiles  = (@($Files | Where-Object Destination -ceq 'run' | ForEach-Object { "$($_.Name)=$($_.Sha256)" }) -join ';')
+        BinHashes      = (@($Files | Where-Object Destination -ceq 'bin' | ForEach-Object { "$($_.Name)=$($_.Sha256)" }) -join ';')
+        EncryptedToken = $EncryptedToken
+        VsChannel      = 'none'
+    }
+    $visualStudio = $Plan.visualStudio
+    if ($visualStudio) {
+        $arguments['VsChannel'] = $visualStudio.channel
+        $arguments['VsEdition'] = $visualStudio.edition
+        $arguments['VsComponents'] = @($visualStudio.components) -join ','
+        $arguments['VsIncludeRecommended'] = if ($visualStudio.includeRecommended) { 'true' } else { 'false' }
+        $arguments['VsMaxAttempts'] = [string] $visualStudio.maxAttempts
+    }
+    $arguments['RunMinutes'] = [string] $Plan.timeouts.runMinutes
+    return $arguments
+}
+
+function Get-DevBoxCompleteArgument {
+    param(
+        [Parameter(Mandatory)][pscustomobject] $Plan,
+        [Parameter(Mandatory)][string] $RunId,
+        [Parameter(Mandatory)][bool] $StopIfRunning
+    )
+
+    [ordered]@{
+        RunId              = $RunId
+        StopIfRunning      = if ($StopIfRunning) { 'true' } else { 'false' }
+        VsChannel          = if ($Plan.visualStudio) { $Plan.visualStudio.channel } else { 'none' }
+        RequiredComponents = if ($Plan.visualStudio) { @($Plan.visualStudio.components) -join ',' } else { '' }
+    }
+}
+
+function New-DevBoxPlan {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][pscustomobject] $Config,
+        [AllowNull()][pscustomobject] $VisualStudioTarget
+    )
+
+    $devBoxConfig = $Config.devBox
+    $timeoutConfig = Get-PropertyValue $Config 'timeouts'
+    $playwrightConfig = Get-PropertyValue $Config 'playwright'
+    $visualStudioConfig = Get-PropertyValue $Config 'visualStudio'
+    $pool = Get-PropertyValue $devBoxConfig 'pool'
+
+    $devBox = [ordered]@{
+        name            = [string] $devBoxConfig.name
+        pool            = if ($pool) { [string] $pool } else { $null }
+        createIfMissing = [bool] (Get-DevBoxSetting $devBoxConfig 'createIfMissing' $false)
+    }
+    $copilotCli = [ordered]@{
+        version = [string] $Config.copilotCli.version
+        sha256  = [string] $Config.copilotCli.sha256
+    }
+    $timeouts = [ordered]@{
+        runMinutes  = [int] (Get-DevBoxSetting $timeoutConfig 'runMinutes' 120)
+        taskMinutes = [int] (Get-DevBoxSetting $timeoutConfig 'taskMinutes' 20)
+        pollSeconds = [int] (Get-DevBoxSetting $timeoutConfig 'pollSeconds' 60)
+    }
+    $playwright = [ordered]@{
+        smokeUrl = [string] (Get-DevBoxSetting $playwrightConfig 'smokeUrl' 'https://playwright.dev')
+    }
+    $visualStudio = $null
+    if ($visualStudioConfig) {
+        if ($null -eq $VisualStudioTarget) {
+            throw 'Resolve the Visual Studio target before creating the plan.'
+        }
+        $channel = [string] $visualStudioConfig.channel
+        $edition = [string] $visualStudioConfig.edition
+        $components = [string[]] @(@($visualStudioConfig.workloads) + @(Get-DevBoxSetting $visualStudioConfig 'components' @()) |
+                ForEach-Object { [string] $_ })
+        $visualStudio = [ordered]@{
+            majorVersion         = [int] $visualStudioConfig.majorVersion
+            channel              = $channel
+            channelId            = $script:DevBoxChannels[$channel].ChannelId
+            edition              = $edition
+            productId            = "Microsoft.VisualStudio.Product.$edition"
+            installationPath     = $script:DevBoxChannels[$channel].InstallationPath
+            components           = $components
+            includeRecommended   = [bool] (Get-DevBoxSetting $visualStudioConfig 'includeRecommended' $false)
+            maxAttempts          = [int] (Get-DevBoxSetting $visualStudioConfig 'maxAttempts' 2)
+            minimumVersion       = [string] $VisualStudioTarget.minimumVersion
+            minimumVersionSource = [string] $VisualStudioTarget.source
+            channelManifest      = $VisualStudioTarget.channelManifest
+            dropCommit           = $VisualStudioTarget.dropCommit
+            dropId               = $VisualStudioTarget.dropId
+        }
+    }
+
+    $artifacts = [System.Collections.Generic.List[object]]::new()
+    foreach ($key in $script:DevBoxSystemScripts.Keys) {
+        $record = Get-ArtifactRecord -RelativePath $script:DevBoxSystemScripts[$key]
+        Assert-DevBoxScriptText -Text (Get-Content -LiteralPath (Join-Path $script:BundleRoot $record.path) -Raw) -Name $record.path
+        $artifacts.Add([pscustomobject][ordered]@{ role = 'system'; name = $key; path = $record.path; sha256 = $record.sha256 })
+    }
+    foreach ($name in $script:DevBoxBinFiles.Keys) {
+        $record = Get-ArtifactRecord -RelativePath $script:DevBoxBinFiles[$name]
+        $artifacts.Add([pscustomobject][ordered]@{ role = 'bin'; name = $name; path = $record.path; sha256 = $record.sha256 })
+    }
+    $record = Get-ArtifactRecord -RelativePath $script:DevBoxHandoffTemplate
+    $artifacts.Add([pscustomobject][ordered]@{ role = 'template'; name = 'HANDOFF.md'; path = $record.path; sha256 = $record.sha256 })
+    foreach ($name in $script:DevBoxSmokeFiles.Keys) {
+        $record = Get-ArtifactRecord -RelativePath $script:DevBoxSmokeFiles[$name]
+        $artifacts.Add([pscustomobject][ordered]@{ role = 'run'; name = $name; path = $record.path; sha256 = $record.sha256 })
+    }
+
+    $plan = [pscustomobject]@{
+        kind          = 'devbox-run'
+        planHash      = $null
+        target        = "Dev Box $($devBox.name) in project $($Config.devCenter.project)"
+        tenantId      = [string] $Config.tenantId
+        devCenter     = [pscustomobject]@{ endpoint = [string] $Config.devCenter.endpoint; project = [string] $Config.devCenter.project }
+        devBox        = [pscustomobject] $devBox
+        copilotCli    = [pscustomobject] $copilotCli
+        visualStudio  = if ($visualStudio) { [pscustomobject] $visualStudio } else { $null }
+        playwright    = [pscustomobject] $playwright
+        timeouts      = [pscustomobject] $timeouts
+        artifacts     = $artifacts.ToArray()
+        handoffSha256 = $null
+        promptSha256  = $null
+        steps         = @()
+        warnings      = @()
+    }
+
+    # Build every command once with a sample run ID so that size problems show up in the plan.
+    $contents = Get-DevBoxArtifactContent -Plan $plan
+    $template = ConvertFrom-DevBoxBytes -Bytes $contents[$script:DevBoxHandoffTemplate]
+    $plan.handoffSha256 = Get-DevBoxSha256 -Bytes (ConvertTo-DevBoxBytes -Text (Format-DevBoxHandoff -Template $template -Plan $plan))
+    $plan.promptSha256 = Get-DevBoxSha256 -Bytes (ConvertTo-DevBoxBytes -Text (Format-DevBoxPrompt -Plan $plan))
+    $sampleRunId = '20000101-000000-0000'
+    $sampleFiles = Get-DevBoxRunFile -Plan $plan -Contents $contents -RunId $sampleRunId
+    $null = @(New-DevBoxStageTask -Contents $contents -Files $sampleFiles -RunId $sampleRunId)
+    $null = ConvertTo-DevBoxCommand -ScriptText (Get-DevBoxScriptText -Contents $contents -Key 'Start') -Name 'start' `
+        -Arguments (Get-DevBoxStartArgument -Plan $plan -Files $sampleFiles -RunId $sampleRunId -EncryptedToken ('A' * 512))
+    $null = ConvertTo-DevBoxCommand -ScriptText (Get-DevBoxScriptText -Contents $contents -Key 'Complete') -Name 'complete' `
+        -Arguments (Get-DevBoxCompleteArgument -Plan $plan -RunId $sampleRunId -StopIfRunning $true)
+
+    $start = if ($devBox.createIfMissing) {
+        "Start Dev Box $($devBox.name) if it is not running; create it in pool $($devBox.pool) if it does not exist"
+    }
+    else {
+        "Start Dev Box $($devBox.name) if it is not running"
+    }
+    $agentWork = if ($visualStudio) {
+        "Visual Studio 18 $($visualStudio.channel) $($visualStudio.edition) at $($visualStudio.minimumVersion) or later with $(@($visualStudio.components) -join ', '), then a headed Playwright smoke test of $($playwright.smokeUrl)"
+    }
+    else {
+        "a headed Playwright smoke test of $($playwright.smokeUrl)"
+    }
+    $plan.steps = @(
+        $start
+        "System task: prepare $($script:DevBoxBase), install Copilot CLI $($copilotCli.version) (SHA-256 $($copilotCli.sha256)), register the Visual Studio helper and create a one-run RSA key"
+        'System task: stage the launcher, the Visual Studio helper, HANDOFF.md, the prompt and the smoke project, each checked against its SHA-256'
+        "System task: encrypt your GitHub token to the box key and start Copilot CLI as the signed-in user (--allow-all, up to $($timeouts.runMinutes) minutes)"
+        "On the box, Copilot CLI follows HANDOFF.md: $agentWork"
+        "System task every $($timeouts.pollSeconds) seconds: report the run state"
+        'System task: stop the run if it is still going, delete the token material, record vswhere and installer facts, and zip the evidence'
+        "System tasks: download the evidence in $($script:DevBoxChunkBytes / 1000000) MB chunks and check its SHA-256"
+        'Host: verify the facts, Visual Studio, the Playwright artifacts and scan the evidence for tokens'
+    )
+
+    $warnings = [System.Collections.Generic.List[string]]::new()
+    $warnings.Add("The box needs a signed-in user session; it may be disconnected. After the box restarts, or on a new box, connect once and disconnect without signing out.")
+    if ($devBox.createIfMissing) {
+        $warnings.Add("If Dev Box $($devBox.name) does not exist, apply creates it in pool $($devBox.pool), which is billed, and then stops because a new box has no user session.")
+    }
+    if ($visualStudio) {
+        $warnings.Add('Installing or updating internal Visual Studio builds unattended is unproven: in the spike the elevated installer could not sign in to vsdrop. If the box is below the minimum version, expect a failed Visual Studio check.')
+    }
+    $warnings.Add('Copilot CLI runs on the box as you with --allow-all and uses AI credits. You are a local administrator there, so the Visual Studio helper limits the agent but is not a security boundary.')
+    $plan.warnings = $warnings.ToArray()
+
+    $hashInput = [ordered]@{
+        kind          = 'devbox-run'
+        tenantId      = $plan.tenantId
+        devCenter     = [ordered]@{ endpoint = $plan.devCenter.endpoint; project = $plan.devCenter.project }
+        devBox        = $devBox
+        copilotCli    = $copilotCli
+        visualStudio  = $visualStudio
+        playwright    = $playwright
+        timeouts      = $timeouts
+        artifacts     = @($plan.artifacts | ForEach-Object { [ordered]@{ role = $_.role; name = $_.name; path = $_.path; sha256 = $_.sha256 } })
+        handoffSha256 = $plan.handoffSha256
+        promptSha256  = $plan.promptSha256
+        steps         = $plan.steps
+    }
+    $plan.planHash = Get-PlanHash -HashInput $hashInput
+    return $plan
+}
+
+function Invoke-DevBoxPreflight {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][pscustomobject] $Config)
+
+    $account = Invoke-AzCommand -Arguments @('account', 'show', '--output', 'json', '--only-show-errors') | ConvertFrom-Json -Depth 20
+    if ([string] $account.tenantId -ne [string] $Config.tenantId) {
+        throw "Azure CLI is signed in to tenant '$($account.tenantId)', but the configuration uses tenant '$($Config.tenantId)'. Run: az login --tenant $($Config.tenantId)"
+    }
+    $context = New-DevBoxContext -Endpoint $Config.devCenter.endpoint -Project $Config.devCenter.project -DevBoxName $Config.devBox.name -TaskMinutes 20
+    $box = Get-DevBoxState -Context $context
+    if ($null -eq $box -and (Get-PropertyValue $Config.devBox 'createIfMissing') -ne $true) {
+        throw "Dev Box '$($Config.devBox.name)' does not exist in project '$($Config.devCenter.project)' for the signed-in user."
+    }
+    [pscustomobject]@{
+        exists            = $null -ne $box
+        powerState        = if ($box) { [string] (Get-PropertyValue $box 'powerState') } else { $null }
+        provisioningState = if ($box) { [string] (Get-PropertyValue $box 'provisioningState') } else { $null }
+    }
+}
+
+function Read-DevBoxJsonFile {
+    param([Parameter(Mandatory)][string] $Path)
+
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        return $null
+    }
+    try {
+        return , (ConvertFrom-DevBoxBytes -Bytes ([System.IO.File]::ReadAllBytes($Path)) | ConvertFrom-Json -Depth 20 -NoEnumerate)
+    }
+    catch {
+        return $null
+    }
+}
+
+function Find-DevBoxSecretInBytes {
+    param([Parameter(Mandatory)][AllowEmptyCollection()][byte[]] $Bytes)
+
+    $texts = @([System.Text.Encoding]::Latin1.GetString($Bytes))
+    if ($Bytes.Length -ge 2 -and (($Bytes[0] -eq 0xFF -and $Bytes[1] -eq 0xFE) -or $Bytes[1] -eq 0)) {
+        $texts += [System.Text.Encoding]::Unicode.GetString($Bytes)
+    }
+    foreach ($kind in $script:DevBoxSecretPatterns.Keys) {
+        foreach ($text in $texts) {
+            if ($text -cmatch $script:DevBoxSecretPatterns[$kind]) {
+                $kind
+                break
+            }
+        }
+    }
+}
+
+function Find-DevBoxSecretPattern {
+    param([Parameter(Mandatory)][string] $Directory)
+
+    $root = [System.IO.Path]::GetFullPath($Directory)
+    $findings = [System.Collections.Generic.List[object]]::new()
+    foreach ($file in @(Get-ChildItem -LiteralPath $root -Recurse -File -Force)) {
+        $relative = [System.IO.Path]::GetRelativePath($root, $file.FullName).Replace('\', '/')
+        if ($file.Length -gt $script:DevBoxMaxScanBytes) {
+            $findings.Add([pscustomobject]@{ file = $relative; kind = 'not-scanned' })
+            continue
+        }
+        $bytes = [System.IO.File]::ReadAllBytes($file.FullName)
+        foreach ($kind in @(Find-DevBoxSecretInBytes -Bytes $bytes)) {
+            $findings.Add([pscustomobject]@{ file = $relative; kind = $kind })
+        }
+        if ($bytes.Length -lt 4 -or $bytes[0] -ne 0x50 -or $bytes[1] -ne 0x4B -or $bytes[2] -ne 3 -or $bytes[3] -ne 4) {
+            continue
+        }
+        # Playwright traces are zips; look one level inside.
+        $stream = [System.IO.MemoryStream]::new($bytes, $false)
+        try {
+            $archive = [System.IO.Compression.ZipArchive]::new($stream, [System.IO.Compression.ZipArchiveMode]::Read)
+            try {
+                foreach ($entry in $archive.Entries) {
+                    if ($entry.FullName.EndsWith('/')) {
+                        continue
+                    }
+                    if ($entry.Length -gt $script:DevBoxMaxScanBytes) {
+                        $findings.Add([pscustomobject]@{ file = "$relative!$($entry.FullName)"; kind = 'not-scanned' })
+                        continue
+                    }
+                    $entryStream = $entry.Open()
+                    $buffer = [System.IO.MemoryStream]::new()
+                    try {
+                        $entryStream.CopyTo($buffer)
+                        foreach ($kind in @(Find-DevBoxSecretInBytes -Bytes $buffer.ToArray())) {
+                            $findings.Add([pscustomobject]@{ file = "$relative!$($entry.FullName)"; kind = $kind })
+                        }
+                    }
+                    finally {
+                        $buffer.Dispose()
+                        $entryStream.Dispose()
+                    }
+                }
+            }
+            finally {
+                $archive.Dispose()
+            }
+        }
+        catch [System.IO.InvalidDataException] {
+            $findings.Add([pscustomobject]@{ file = $relative; kind = 'unreadable-archive' })
+        }
+        finally {
+            $stream.Dispose()
+        }
+    }
+    return $findings.ToArray()
+}
+
+function New-DevBoxCheck {
+    param(
+        [Parameter(Mandatory)][string] $Name,
+        [Parameter(Mandatory)][bool] $Passed,
+        [Parameter(Mandatory)][AllowEmptyString()][string] $Detail
+    )
+
+    [pscustomobject]@{ name = $Name; passed = $Passed; detail = $Detail }
+}
+
+function Test-DevBoxEvidence {
+    param(
+        [Parameter(Mandatory)][pscustomobject] $Plan,
+        [Parameter(Mandatory)][string] $EvidenceDirectory,
+        [Parameter(Mandatory)][string] $RunId
+    )
+
+    # Only facts recorded by the SYSTEM tasks and files checked here count; result.json
+    # is written by the on-box agent and is informational.
+    $checks = [System.Collections.Generic.List[object]]::new()
+    $facts = Read-DevBoxJsonFile -Path (Join-Path $EvidenceDirectory 'system\facts.json')
+    $factsValid = $null -ne $facts -and (Get-PropertyValue $facts 'schemaVersion') -eq 1 -and [string] (Get-PropertyValue $facts 'runId') -ceq $RunId
+    $checks.Add((New-DevBoxCheck -Name 'facts' -Passed $factsValid -Detail $(if ($factsValid) { 'system/facts.json is for this run.' } else { 'system/facts.json is missing, invalid or for another run.' })))
+    if (-not $factsValid) {
+        $facts = $null
+    }
+
+    $copilotExit = [string] (Get-PropertyValue $facts 'copilotExit')
+    $checks.Add((New-DevBoxCheck -Name 'copilot-exit' -Passed ($copilotExit -ceq '0') -Detail "Copilot CLI exit code: '$copilotExit'."))
+    $taskFound = (Get-PropertyValue $facts 'taskFound') -eq $true
+    $taskResult = Get-PropertyValue $facts 'taskLastResult'
+    $checks.Add((New-DevBoxCheck -Name 'copilot-task' -Passed ($taskFound -and (Test-JsonInteger $taskResult) -and $taskResult -eq 0) `
+                -Detail "Scheduled task found: $taskFound; last result: '$taskResult'."))
+    $stopped = Get-PropertyValue $facts 'stoppedByHost'
+    $checks.Add((New-DevBoxCheck -Name 'finished-in-time' -Passed ($stopped -is [bool] -and -not $stopped) `
+                -Detail $(if ($stopped -eq $true) { 'The host stopped the run.' } else { 'The run ended on its own.' })))
+
+    $visualStudio = $Plan.visualStudio
+    if ($visualStudio) {
+        $minimum = [version] $visualStudio.minimumVersion
+        $instances = @(Read-DevBoxJsonFile -Path (Join-Path $EvidenceDirectory 'system\vswhere-all.json') | ForEach-Object { $_ })
+        $found = [System.Collections.Generic.List[string]]::new()
+        $verified = $false
+        foreach ($instance in $instances) {
+            if ([string] (Get-PropertyValue $instance 'channelId') -cne $visualStudio.channelId -or
+                [string] (Get-PropertyValue $instance 'installationPath') -ine $visualStudio.installationPath -or
+                [string] (Get-PropertyValue $instance 'productId') -cne $visualStudio.productId) {
+                continue
+            }
+            $installed = [string] (Get-PropertyValue $instance 'installationVersion')
+            $complete = (Get-PropertyValue $instance 'isComplete') -eq $true
+            $launchable = (Get-PropertyValue $instance 'isLaunchable') -eq $true
+            $found.Add("$installed complete=$complete launchable=$launchable")
+            $parsed = $null
+            if ([version]::TryParse($installed, [ref] $parsed) -and $parsed -ge $minimum -and $complete -and $launchable) {
+                $verified = $true
+            }
+        }
+        $detail = if ($found.Count -gt 0) { "Found $($visualStudio.channelId) $($found -join '; '); need $minimum or later, complete and launchable." } else { "No $($visualStudio.channelId) $($visualStudio.productId) instance at $($visualStudio.installationPath)." }
+        $checks.Add((New-DevBoxCheck -Name 'visual-studio' -Passed $verified -Detail $detail))
+
+        $required = @(Read-DevBoxJsonFile -Path (Join-Path $EvidenceDirectory 'system\vswhere-requires.json') | ForEach-Object { $_ })
+        $hasComponents = @($required | Where-Object {
+                [string] (Get-PropertyValue $_ 'channelId') -ceq $visualStudio.channelId -and
+                [string] (Get-PropertyValue $_ 'installationPath') -ieq $visualStudio.installationPath
+            }).Count -gt 0
+        $checks.Add((New-DevBoxCheck -Name 'visual-studio-components' -Passed $hasComponents `
+                    -Detail "vswhere -requires $(@($visualStudio.components) -join ' ') $(if ($hasComponents) { 'matches' } else { 'does not match' }) the instance."))
+
+        $manifestFailure = Get-PropertyValue $facts 'manifestFailure'
+        $logCount = @(Get-PropertyValue $facts 'ddLogs').Count
+        $checks.Add((New-DevBoxCheck -Name 'visual-studio-manifest' -Passed ($manifestFailure -is [bool] -and -not $manifestFailure) `
+                    -Detail $(if ($manifestFailure -eq $true) { "An installer log says 'Unable to download the channel manifest'." } else { "$logCount installer logs checked." })))
+    }
+
+    $pwDirectory = Join-Path $EvidenceDirectory 'run\pw'
+    foreach ($name in $script:DevBoxPlaywrightFiles.Keys) {
+        $path = Join-Path $pwDirectory $name
+        $passed = $false
+        $detail = "run/pw/$name is missing."
+        if (Test-Path -LiteralPath $path -PathType Leaf) {
+            $head = [byte[]]::new(4)
+            $stream = [System.IO.File]::OpenRead($path)
+            try {
+                $read = $stream.Read($head, 0, 4)
+            }
+            finally {
+                $stream.Dispose()
+            }
+            $passed = $read -eq 4 -and [Convert]::ToHexString($head) -ceq $script:DevBoxPlaywrightFiles[$name]
+            $detail = if ($passed) { "run/pw/$name is present ($((Get-Item -LiteralPath $path).Length) bytes)." } else { "run/pw/$name is not a valid file of its type." }
+        }
+        $checks.Add((New-DevBoxCheck -Name "playwright-$([System.IO.Path]::GetExtension($name).TrimStart('.'))" -Passed $passed -Detail $detail))
+    }
+    $pwResult = Read-DevBoxJsonFile -Path (Join-Path $pwDirectory 'pw-result.json')
+    $pwExit = Get-PropertyValue $pwResult 'exitCode'
+    $pwPassed = (Test-JsonInteger $pwExit) -and $pwExit -eq 0 -and (Get-PropertyValue $pwResult 'headed') -eq $true
+    $checks.Add((New-DevBoxCheck -Name 'playwright-result' -Passed $pwPassed -Detail "pw-result.json exit code: '$pwExit', headed: '$(Get-PropertyValue $pwResult 'headed')'."))
+
+    $findings = @(Find-DevBoxSecretPattern -Directory $EvidenceDirectory)
+    $secretDetail = if ($findings.Count -eq 0) { 'No token patterns found.' } else { 'Possible secrets: ' + (@($findings | ForEach-Object { "$($_.file) ($($_.kind))" }) -join ', ') + '. Review and delete the evidence.' }
+    $checks.Add((New-DevBoxCheck -Name 'secret-scan' -Passed ($findings.Count -eq 0) -Detail $secretDetail))
+    return $checks.ToArray()
+}
+
+function New-DevBoxRunId {
+    $suffix = [Convert]::ToHexString([System.Security.Cryptography.RandomNumberGenerator]::GetBytes(2)).ToLowerInvariant()
+    return [DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss', [System.Globalization.CultureInfo]::InvariantCulture) + "-$suffix"
+}
+
+function Get-DevBoxEvidence {
+    param(
+        [Parameter(Mandatory)][pscustomobject] $Context,
+        [Parameter(Mandatory)][hashtable] $Contents,
+        [Parameter(Mandatory)][string] $RunId,
+        [Parameter(Mandatory)][long] $Length,
+        [Parameter(Mandatory)][string] $Sha256,
+        [Parameter(Mandatory)][string] $Path
+    )
+
+    if ($Length -le 0 -or $Length -gt $script:DevBoxMaxEvidenceBytes) {
+        throw "The evidence zip is $Length bytes; the limit is $($script:DevBoxMaxEvidenceBytes / 1MB) MB."
+    }
+    $readScript = Get-DevBoxScriptText -Contents $Contents -Key 'Read'
+    $chunks = [int] [Math]::Ceiling($Length / $script:DevBoxChunkBytes)
+    $buffer = [System.IO.MemoryStream]::new()
+    try {
+        for ($index = 0; $index -lt $chunks; $index++) {
+            $offset = [long] $index * $script:DevBoxChunkBytes
+            $count = [long] [Math]::Min($script:DevBoxChunkBytes, $Length - $offset)
+            Write-Information "Downloading evidence chunk $($index + 1) of $chunks."
+            $displayName = "fetch-$($index + 1)"
+            $command = ConvertTo-DevBoxCommand -ScriptText $readScript -Name 'read evidence' `
+                -Arguments ([ordered]@{ RunId = $RunId; Offset = [string] $offset; Length = [string] $count })
+            $lines = (Invoke-DevBoxTaskGroup -Context $Context -Name "akadevmon-$RunId-$displayName" -NoLog `
+                    -Tasks @([pscustomobject]@{ displayName = $displayName; command = $command }))[$displayName]
+            if ((Get-DevBoxOutputValue -Lines $lines -Key 'ZIP_LEN') -cne [string] $Length -or
+                (Get-DevBoxOutputValue -Lines $lines -Key 'ZIP_SHA') -cne $Sha256) {
+                throw 'The evidence zip changed on the box while it was being downloaded.'
+            }
+            if ((Get-DevBoxOutputValue -Lines $lines -Key 'CHUNK_OFFSET') -cne [string] $offset -or
+                (Get-DevBoxOutputValue -Lines $lines -Key 'CHUNK_LEN') -cne [string] $count -or
+                @($lines) -cnotcontains 'CHUNK_END') {
+                throw "Evidence chunk $($index + 1) is incomplete."
+            }
+            $data = -join @($lines | Where-Object { $_.StartsWith('D:', [StringComparison]::Ordinal) } | ForEach-Object { $_.Substring(2) })
+            $bytes = [Convert]::FromBase64String($data)
+            if ($bytes.Length -ne $count) {
+                throw "Evidence chunk $($index + 1) has $($bytes.Length) bytes; expected $count."
+            }
+            $buffer.Write($bytes, 0, $bytes.Length)
+        }
+        $zipBytes = $buffer.ToArray()
+    }
+    finally {
+        $buffer.Dispose()
+    }
+    $actual = Get-DevBoxSha256 -Bytes $zipBytes
+    if ($actual -cne $Sha256) {
+        throw "The downloaded evidence zip has SHA-256 $actual; the box reported $Sha256."
+    }
+    [System.IO.File]::WriteAllBytes($Path, $zipBytes)
+}
+
+function Invoke-DevBoxRunPlan {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][pscustomobject] $Plan,
+        [Parameter(Mandatory)][string] $ExpectedPlanHash,
+        [Parameter(Mandatory)][string] $EvidenceDirectory
+    )
+
+    if ($ExpectedPlanHash -cne $Plan.planHash) {
+        throw "Approval hash mismatch. Expected '$ExpectedPlanHash'; current plan is '$($Plan.planHash)'. Review the new plan before applying."
+    }
+    $contents = Get-DevBoxArtifactContent -Plan $Plan
+    $runId = New-DevBoxRunId
+    $files = Get-DevBoxRunFile -Plan $Plan -Contents $contents -RunId $runId
+    $stageTasks = @(New-DevBoxStageTask -Contents $contents -Files $files -RunId $runId)
+    $initCommand = ConvertTo-DevBoxCommand -ScriptText (Get-DevBoxScriptText -Contents $contents -Key 'Initialize') -Name 'initialize' `
+        -Arguments ([ordered]@{ CliVersion = $Plan.copilotCli.version; CliSha256 = $Plan.copilotCli.sha256 })
+
+    $runDirectory = Join-Path ([System.IO.Path]::GetFullPath($EvidenceDirectory)) $runId
+    if (Test-Path -LiteralPath $runDirectory) {
+        throw "'$runDirectory' already exists."
+    }
+    $context = New-DevBoxContext -Endpoint $Plan.devCenter.endpoint -Project $Plan.devCenter.project -DevBoxName $Plan.devBox.name -TaskMinutes $Plan.timeouts.taskMinutes
+    $context.HostDirectory = Join-Path $runDirectory 'host'
+    New-Item -ItemType Directory -Path $context.HostDirectory -Force | Out-Null
+    $boxEvidence = "$($script:DevBoxBase)\verify\$runId\evidence.zip"
+
+    $result = [ordered]@{
+        status            = $null
+        runId             = $runId
+        planHash          = $Plan.planHash
+        devBox            = $Plan.devBox.name
+        message           = $null
+        timedOut          = $false
+        evidenceDirectory = $null
+        evidenceZip       = $null
+        evidenceSha256    = $null
+        skipped           = @()
+        checks            = @()
+    }
+    $github = $null
+    $launched = $false
+    $completed = $false
+    try {
+        $context.PrivateDirectory = New-PrivateDirectory
+        $github = Get-DevBoxGitHubToken
+        Write-Information "Run $runId on Dev Box $($Plan.devBox.name); GitHub token from $($github.Source)."
+        $null = Start-DevBoxIfNeeded -Context $context -Plan $Plan
+
+        Write-Information 'Preparing the box.'
+        $init = (Invoke-DevBoxTaskGroup -Context $context -Name "akadevmon-$runId-init" `
+                -Tasks @([pscustomobject]@{ displayName = 'initialize'; command = $initCommand }))['initialize']
+        if (@($init) -ccontains 'NO_USER_SESSION') {
+            $result.status = 'NoUserSession'
+            $result.message = "Dev Box $($Plan.devBox.name) has no signed-in user session. Connect to it once, disconnect without signing out, then run the same apply command again."
+            return [pscustomobject] $result
+        }
+        $publicKey = Get-DevBoxOutputValue -Lines $init -Key 'PUBKEY'
+        if (@($init) -cnotcontains 'BOOTSTRAP_OK' -or -not $publicKey) {
+            throw 'The box was not prepared.'
+        }
+        Write-Information "Box prepared for $(Get-DevBoxOutputValue -Lines $init -Key 'USER') (Copilot CLI $(Get-DevBoxOutputValue -Lines $init -Key 'CLI'))."
+
+        Write-Information "Staging $($stageTasks.Count) files."
+        $staged = Invoke-DevBoxTaskGroup -Context $context -Name "akadevmon-$runId-stage" -Tasks $stageTasks
+        foreach ($task in $stageTasks) {
+            $expected = "FILE_OK=$($task.file.Destination)/$($task.file.Name) $($task.file.Sha256)"
+            if (@($staged[$task.displayName]) -cnotcontains $expected) {
+                throw "The box did not confirm $($task.file.Destination)/$($task.file.Name)."
+            }
+        }
+
+        $encrypted = Protect-DevBoxToken -PublicKeyXml $publicKey -Token $github.Token
+        $startCommand = ConvertTo-DevBoxCommand -ScriptText (Get-DevBoxScriptText -Contents $contents -Key 'Start') -Name 'start' `
+            -Arguments (Get-DevBoxStartArgument -Plan $Plan -Files $files -RunId $runId -EncryptedToken $encrypted)
+        Write-Information 'Starting Copilot CLI on the box.'
+        $launched = $true
+        $start = (Invoke-DevBoxTaskGroup -Context $context -Name "akadevmon-$runId-start" `
+                -Tasks @([pscustomobject]@{ displayName = 'start'; command = $startCommand }))['start']
+        if (@($start) -ccontains 'NO_USER_SESSION') {
+            $launched = $false
+            $result.status = 'NoUserSession'
+            $result.message = "Dev Box $($Plan.devBox.name) has no signed-in user session. Connect to it once, disconnect without signing out, then run the same apply command again."
+            return [pscustomobject] $result
+        }
+        if (@($start) -cnotcontains 'LAUNCH_OK') {
+            throw 'Copilot CLI was not started.'
+        }
+
+        $statusScript = Get-DevBoxScriptText -Contents $contents -Key 'Status'
+        $statusCommand = ConvertTo-DevBoxCommand -ScriptText $statusScript -Name 'status' -Arguments ([ordered]@{ RunId = $runId })
+        $maxPolls = [int] [Math]::Ceiling(($Plan.timeouts.runMinutes + 15) * 60 / $Plan.timeouts.pollSeconds)
+        $state = 'running'
+        $failures = 0
+        for ($poll = 1; $poll -le $maxPolls; $poll++) {
+            Wait-DevBoxInterval -Seconds $Plan.timeouts.pollSeconds
+            try {
+                $lines = (Invoke-DevBoxTaskGroup -Context $context -Name "akadevmon-$runId-status-$poll" `
+                        -Tasks @([pscustomobject]@{ displayName = 'status'; command = $statusCommand }))['status']
+                $failures = 0
+            }
+            catch {
+                $failures++
+                if ($failures -ge 3) {
+                    throw
+                }
+                Write-Information "Status check $poll failed: $(Hide-RuntimeSecret $_.Exception.Message)"
+                continue
+            }
+            $state = [string] (Get-DevBoxOutputValue -Lines $lines -Key 'RUN_STATE')
+            Write-Information "Run state: $state (task $(Get-DevBoxOutputValue -Lines $lines -Key 'TASK_STATE'), Visual Studio attempts $(Get-DevBoxOutputValue -Lines $lines -Key 'VS_ATTEMPTS'))."
+            if ($state -in @('finished', 'stopped', 'missing')) {
+                break
+            }
+        }
+        $result.timedOut = $state -notin @('finished', 'stopped', 'missing')
+
+        Write-Information 'Collecting the evidence on the box.'
+        $completeCommand = ConvertTo-DevBoxCommand -ScriptText (Get-DevBoxScriptText -Contents $contents -Key 'Complete') -Name 'complete' `
+            -Arguments (Get-DevBoxCompleteArgument -Plan $Plan -RunId $runId -StopIfRunning $result.timedOut)
+        $complete = (Invoke-DevBoxTaskGroup -Context $context -Name "akadevmon-$runId-complete" `
+                -Tasks @([pscustomobject]@{ displayName = 'complete'; command = $completeCommand }))['complete']
+        $completed = $true
+        if (@($complete) -cnotcontains 'COMPLETE_OK') {
+            throw 'The evidence was not collected.'
+        }
+        $result.skipped = @($complete | Where-Object { $_.StartsWith('SKIPPED=', [StringComparison]::Ordinal) } | ForEach-Object { $_.Substring(8) })
+        $zipLength = [long] 0
+        $zipSha = [string] (Get-DevBoxOutputValue -Lines $complete -Key 'ZIP_SHA')
+        if (-not [long]::TryParse([string] (Get-DevBoxOutputValue -Lines $complete -Key 'ZIP_LEN'), [ref] $zipLength) -or $zipSha -cnotmatch '^[0-9a-f]{64}$') {
+            throw 'The box did not report the evidence zip.'
+        }
+
+        $zipPath = Join-Path $runDirectory 'evidence.zip'
+        Get-DevBoxEvidence -Context $context -Contents $contents -RunId $runId -Length $zipLength -Sha256 $zipSha -Path $zipPath
+        $extracted = Join-Path $runDirectory 'evidence'
+        Expand-EvidenceArchive -Path $zipPath -Destination $extracted
+        $result.evidenceZip = $zipPath
+        $result.evidenceSha256 = $zipSha
+        $result.evidenceDirectory = $extracted
+
+        Write-Information 'Verifying the evidence.'
+        $result.checks = @(Test-DevBoxEvidence -Plan $Plan -EvidenceDirectory $extracted -RunId $runId)
+        $failed = @($result.checks | Where-Object { -not $_.passed })
+        $result.status = if ($failed.Count -eq 0) { 'Passed' } else { 'Failed' }
+        $result.message = if ($failed.Count -eq 0) { 'All checks passed.' } else { "Failed checks: $(@($failed | ForEach-Object name) -join ', ')." }
+        [System.IO.File]::WriteAllText((Join-Path $runDirectory 'verification.json'), ([pscustomobject] $result | ConvertTo-Json -Depth 6),
+            (New-Object System.Text.UTF8Encoding($false)))
+        return [pscustomobject] $result
+    }
+    catch {
+        $message = Hide-RuntimeSecret $_.Exception.Message
+        $note = ''
+        if ($launched -and -not $completed) {
+            try {
+                $stopCommand = ConvertTo-DevBoxCommand -ScriptText (Get-DevBoxScriptText -Contents $contents -Key 'Complete') -Name 'complete' `
+                    -Arguments (Get-DevBoxCompleteArgument -Plan $Plan -RunId $runId -StopIfRunning $true)
+                $null = Invoke-DevBoxTaskGroup -Context $context -Name "akadevmon-$runId-stop" `
+                    -Tasks @([pscustomobject]@{ displayName = 'complete'; command = $stopCommand })
+                $note = " The run was stopped and its evidence is on the box at $boxEvidence."
+            }
+            catch {
+                $note = " Stopping the run also failed: $(Hide-RuntimeSecret $_.Exception.Message)"
+            }
+        }
+        elseif ($completed) {
+            $note = " The evidence is on the box at $boxEvidence."
+        }
+        throw "Dev Box run $runId failed: $message$note Host logs: $($context.HostDirectory)"
+    }
+    finally {
+        if ($github) {
+            Unregister-RuntimeSecret -Secret $github.Token
+        }
+        $github = $null
+        Remove-PrivateDirectory -Path $context.PrivateDirectory
+    }
+}
+
+#endregion
+
 Export-ModuleMember -Function @(
     'Assert-Config',
     'Resolve-VisualStudioBuild',
@@ -2315,5 +3841,10 @@ Export-ModuleMember -Function @(
     'Resolve-TestRunSource',
     'New-VmTestRunPlan',
     'Invoke-VmTestRunPreflight',
-    'Invoke-VmTestRunPlan'
+    'Invoke-VmTestRunPlan',
+    'Assert-DevBoxConfig',
+    'Resolve-DevBoxVisualStudioTarget',
+    'New-DevBoxPlan',
+    'Invoke-DevBoxPreflight',
+    'Invoke-DevBoxRunPlan'
 )

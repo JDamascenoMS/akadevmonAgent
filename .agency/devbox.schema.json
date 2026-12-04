@@ -1,0 +1,211 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.microsoft.com/agency/devbox-run/v1.json",
+  "title": "Agency Microsoft Dev Box run configuration",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "target",
+    "tenantId",
+    "devCenter",
+    "devBox",
+    "copilotCli"
+  ],
+  "properties": {
+    "$schema": {
+      "type": "string"
+    },
+    "schemaVersion": {
+      "const": 1
+    },
+    "target": {
+      "const": "devbox"
+    },
+    "tenantId": {
+      "type": "string",
+      "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "devCenter": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "endpoint",
+        "project"
+      ],
+      "properties": {
+        "endpoint": {
+          "type": "string",
+          "description": "Dev Center data-plane endpoint, as shown by az devcenter dev project list.",
+          "pattern": "^https://[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}-[a-z0-9-]{1,80}\\.[a-z0-9]{1,40}\\.devcenter\\.azure\\.com/$"
+        },
+        "project": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{2,62}$"
+        }
+      }
+    },
+    "devBox": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{2,62}$"
+        },
+        "pool": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{2,62}$"
+        },
+        "createIfMissing": {
+          "type": "boolean",
+          "default": false,
+          "description": "Create the box in pool when it does not exist. A new box is billed and has no user session until you connect once."
+        }
+      },
+      "if": {
+        "properties": {
+          "createIfMissing": {
+            "const": true
+          }
+        },
+        "required": [
+          "createIfMissing"
+        ]
+      },
+      "then": {
+        "required": [
+          "pool"
+        ]
+      }
+    },
+    "copilotCli": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "sha256"
+      ],
+      "properties": {
+        "version": {
+          "type": "string",
+          "pattern": "^\\d{1,4}\\.\\d{1,4}\\.\\d{1,6}$"
+        },
+        "sha256": {
+          "type": "string",
+          "description": "SHA-256 of copilot-win32-x64.zip from the github/copilot-cli release.",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    },
+    "visualStudio": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "majorVersion",
+        "channel",
+        "edition",
+        "workloads"
+      ],
+      "properties": {
+        "majorVersion": {
+          "const": 18
+        },
+        "channel": {
+          "enum": [
+            "int.main",
+            "IntPreview"
+          ]
+        },
+        "edition": {
+          "enum": [
+            "Enterprise",
+            "Professional",
+            "Community"
+          ]
+        },
+        "workloads": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "enum": [
+              "Microsoft.VisualStudio.Workload.ManagedDesktop",
+              "Microsoft.VisualStudio.Workload.NetWeb",
+              "Microsoft.VisualStudio.Workload.Azure",
+              "Microsoft.VisualStudio.Workload.NativeDesktop",
+              "Microsoft.VisualStudio.Workload.Universal",
+              "Microsoft.VisualStudio.Workload.Data"
+            ]
+          }
+        },
+        "components": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "enum": [
+              "Microsoft.VisualStudio.Component.Git",
+              "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+              "Microsoft.VisualStudio.Component.Windows11SDK.26100",
+              "Microsoft.VisualStudio.ComponentGroup.Azure.Prerequisites"
+            ]
+          }
+        },
+        "includeRecommended": {
+          "type": "boolean",
+          "default": false
+        },
+        "minimumVersion": {
+          "type": "string",
+          "description": "'latest' resolves the channel's current build on the host at plan time (online only); otherwise a pinned four-part version.",
+          "pattern": "^(latest|\\d{1,5}\\.\\d{1,5}\\.\\d{1,6}\\.\\d{1,6})$",
+          "default": "latest"
+        },
+        "maxAttempts": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 5,
+          "default": 2
+        }
+      }
+    },
+    "playwright": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "smokeUrl": {
+          "type": "string",
+          "pattern": "^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~%/?=&+-]*)?$",
+          "default": "https://playwright.dev"
+        }
+      }
+    },
+    "timeouts": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "runMinutes": {
+          "type": "integer",
+          "minimum": 15,
+          "maximum": 480,
+          "default": 120
+        },
+        "taskMinutes": {
+          "type": "integer",
+          "minimum": 5,
+          "maximum": 60,
+          "default": 20
+        },
+        "pollSeconds": {
+          "type": "integer",
+          "minimum": 30,
+          "maximum": 600,
+          "default": 60
+        }
+      }
+    }
+  }
+}

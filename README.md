@@ -1,6 +1,6 @@
 # Agency Azure Development VM Agent
 
-This repository contains an Agency-compatible GitHub Copilot agent that plans and provisions a private Azure Windows development VM. It installs selected .NET SDKs and Visual Studio workloads, enables Microsoft Entra sign-in, assigns VM-scoped login roles, and configures auto-shutdown. Visual Studio comes from the public 2022 release or, optionally, from an [internal build](#internal-visual-studio-builds). Optionally, a local test user signs in automatically so that [headed Playwright tests](#headed-test-runs) can run on the VM and upload their evidence.
+This repository contains an Agency-compatible GitHub Copilot agent that plans and provisions a private Azure Windows development VM. It installs selected .NET SDKs and Visual Studio workloads, enables Microsoft Entra sign-in, assigns VM-scoped login roles, and configures auto-shutdown. Visual Studio comes from the public 2022 release or, optionally, from an [internal build](#internal-visual-studio-builds). Optionally, a local test user signs in automatically so that [headed Playwright tests](#headed-test-runs) can run on the VM and upload their evidence. The same Visual Studio and headed Playwright work can instead run unattended on an existing [Microsoft Dev Box](#microsoft-dev-box-runs), driven by GitHub Copilot CLI on the box.
 
 It can run directly as a repository agent or be installed as an Agency/Copilot plugin.
 
@@ -22,6 +22,7 @@ It can run directly as a repository agent or be installed as an Agency/Copilot p
 - Provisioning stops on the first failure and reports partial state. It never silently deletes resources.
 - The optional interactive test user is a local non-administrator whose password is generated on the VM and stored only as an LSA secret. See [Interactive test session](#interactive-test-session).
 - Headed test runs are a separate entry point with their own plan and approval hash, which covers the resolved commit. Test code runs only as the test user and is treated as untrusted by the SYSTEM-side script and by the host that extracts its evidence. See [Headed test runs](#headed-test-runs).
+- Dev Box runs are a third entry point with their own configuration, plan and approval hash. The only Azure changes they make are starting the box (or creating it, when configured) and adding customization tasks to it. Your GitHub token reaches the box only encrypted to a one-run key, and the host verifies the result from facts recorded by SYSTEM rather than from the on-box agent's report. See [Microsoft Dev Box runs](#microsoft-dev-box-runs).
 
 ## Prerequisites
 
@@ -33,6 +34,8 @@ It can run directly as a repository agent or be installed as an Agency/Copilot p
 - Same-tenant Entra user or group object IDs. Guest accounts cannot sign in through `AADLoginForWindows`.
 
 The provisioning identity generally needs VM/resource creation rights and `Microsoft.Authorization/roleAssignments/write`. A user needs `Virtual Machine Administrator Login` or `Virtual Machine User Login`; Owner or Contributor alone does not grant VM sign-in.
+
+Dev Box runs have [their own prerequisites](#microsoft-dev-box-runs) and need none of the VM permissions above.
 
 ## Configure
 
@@ -210,6 +213,160 @@ Blobs are never deleted by this tool. Use a lifecycle management rule on the `te
 - Microsoft Edge being present on the Windows Server 2025 image.
 - The access control of the summary file and the results folder on a real VM.
 
+## Microsoft Dev Box runs
+
+[`scripts/Invoke-DevBoxRun.ps1`](scripts/Invoke-DevBoxRun.ps1) does the Visual Studio and headed Playwright work on an existing [Microsoft Dev Box](https://learn.microsoft.com/azure/dev-box/) instead of a VM, and nobody connects to the box:
+
+1. The host starts the box and prepares it through Dev Center customization tasks.
+2. GitHub Copilot CLI then runs on the box as you and follows a generated `HANDOFF.md`. It installs or updates the internal Visual Studio build and runs a headed Playwright smoke test.
+3. The host downloads the evidence and decides pass or fail from facts it collects itself.
+
+Each configuration selects one target with `target`. The VM path above is unchanged.
+
+### Set up
+
+You need:
+
+- The Dev Box User role in the Dev Center project and an existing dev box of your own in it. You are a local administrator on your boxes.
+- Azure CLI signed in to the project's tenant, with the `devcenter` extension (`az extension add --name devcenter`) at a version that has `az devcenter dev customization-group`.
+- A GitHub account with Copilot. Its token is taken from `COPILOT_GITHUB_TOKEN`, `GH_TOKEN` or `GITHUB_TOKEN`, or, if none of these is set, from `gh auth token`.
+  - Accepted: OAuth tokens (`gho_`, `ghu_`) and fine-grained personal access tokens (`github_pat_`).
+  - Refused: classic personal access tokens (`ghp_`), which Copilot CLI does not accept.
+- A signed-in user session on the box; it may be disconnected. Customization tasks run without anyone signed in, but the scheduled tasks that run as you need your session.
+  - After the box restarts, and on a new box, connect once and disconnect without signing out.
+  - Without a session, apply reports `NoUserSession` and exits with 2.
+- Only one run per box at a time, because runs share the token key and the scheduled tasks.
+
+Copy [`.agency/devbox.example.json`](.agency/devbox.example.json) to `.agency/devbox.json`. The contract is [`.agency/devbox.schema.json`](.agency/devbox.schema.json):
+
+- **`devCenter`:**
+  - `endpoint` is the project's data-plane endpoint, as shown by `az devcenter dev project list`. It must belong to `tenantId`.
+  - `project` is the project name.
+- **`devBox`:**
+  - `name` is your box.
+  - With `createIfMissing` and `pool`, apply creates a missing box in that pool. A new box is billed and has no user session yet, so the run then stops and asks you to connect once.
+- **`copilotCli`:** pins the Copilot CLI release by version and by the SHA-256 of `copilot-win32-x64.zip` from the `github/copilot-cli` release. The box refuses any other download.
+- **`visualStudio`** is optional:
+  - `majorVersion` is 18, and `channel` is `int.main` or `IntPreview`.
+  - `workloads` and `components` come from the allowlist in the schema.
+  - `minimumVersion` is either a four-part version or `latest`. The host resolves `latest` to the channel's current build when it plans.
+  - `maxAttempts` (1-5) limits how often the installer may run.
+- **`playwright.smokeUrl`:** the HTTPS page that the smoke test opens.
+- **`timeouts`:**
+  - `runMinutes` (15-480) limits the on-box run.
+  - `taskMinutes` (5-60) limits each customization task.
+  - `pollSeconds` (30-600) sets the interval between status checks.
+
+### Plan and run
+
+```powershell
+pwsh -NoProfile -File .\scripts\Invoke-DevBoxRun.ps1 -ConfigPath .\.agency\devbox.json -Plan
+```
+
+Planning checks that Azure CLI is signed in to the configured tenant and that the box exists, and shows its power state. For `latest`, it follows the channel's public `aka.ms` redirect. It then reads the build version from the channel manifest with a vsdrop token, which it discards, as for [internal builds](#internal-visual-studio-builds) on a VM. Planning changes nothing.
+
+The plan hash covers:
+
+- the tenant, endpoint, project and box;
+- the Copilot CLI version and SHA-256;
+- the resolved Visual Studio build, the smoke URL and the timeouts;
+- the SHA-256 of every box script and smoke project file, and of the generated handoff and prompt;
+- the steps.
+
+It never includes the GitHub token. A new build in the channel, or any changed file, needs a new approval. `-Offline` skips the Azure checks and refuses `latest`.
+
+```powershell
+pwsh -NoProfile -File .\scripts\Invoke-DevBoxRun.ps1 `
+  -ConfigPath .\.agency\devbox.json `
+  -Apply `
+  -ExpectedPlanHash <64-character-plan-hash>
+```
+
+Apply prints a JSON result with these fields:
+
+- `status`: `Passed`, `Failed` or `NoUserSession`;
+- `runId`, `message` and `timedOut`;
+- the evidence folder, zip and SHA-256;
+- every check.
+
+The exit code is 0 for `Passed`, 2 for `NoUserSession` and 1 for `Failed`. An infrastructure failure prints an error instead of a result. That error says whether the run was stopped and where its evidence and the host logs are.
+
+The evidence is extracted into `devbox-evidence\<run-id>\evidence`; change the location with `-EvidenceDirectory`. `verification.json` is written next to it. A run takes at least several minutes, plus Visual Studio installation time, and uses AI credits.
+
+### What happens on the box
+
+Every box-side step is a Dev Center customization task (`~/powershell`, `runAs: System`). It runs as SYSTEM in session 0 under Windows PowerShell 5.1, even while you are disconnected. Each task's script is a hash-pinned file from [`scripts/devbox`](scripts/devbox), sent inline with its arguments.
+
+1. **Prepare** ([`Initialize-DevBox.ps1`](scripts/devbox/Initialize-DevBox.ps1)):
+   - Creates `C:\ProgramData\akadevmon`, which Administrators own and users can only read, and finds the signed-in user.
+   - Downloads the pinned Copilot CLI and checks its SHA-256.
+   - Creates a fresh RSA-3072 key for this run and prints its public key. The private key is protected with DPAPI (machine scope), and only SYSTEM, Administrators and you can read it.
+   - Registers the Visual Studio helper task.
+2. **Stage** ([`Write-DevBoxFile.ps1`](scripts/devbox/Write-DevBoxFile.ps1)):
+   - Writes the launcher, the Visual Studio helper, `HANDOFF.md`, the prompt and the smoke project, and checks the SHA-256 of each.
+   - Helpers go to an admin-only `bin` folder. Run inputs go to `runs\<run-id>`.
+3. **Start** ([`Start-DevBoxRun.ps1`](scripts/devbox/Start-DevBoxRun.ps1)):
+   - The host encrypts your GitHub token to the box's public key with RSA-OAEP. Only the ciphertext leaves the host.
+   - The task rechecks the staged inputs and saves the ciphertext as `token.enc` in the run folder.
+   - It starts scheduled task `akadevmon-copilot` in your session (logon type Interactive, limited rights).
+4. **Run** ([`Invoke-CopilotRun.ps1`](scripts/devbox/Invoke-CopilotRun.ps1)):
+   - As you, the launcher decrypts the token, deletes `token.enc`, and passes the token only as `COPILOT_GITHUB_TOKEN`.
+   - It then runs `copilot -p <prompt> --allow-all --no-ask-user` with the run folder as working directory.
+   - The agent follows `HANDOFF.md`:
+     - It checks Visual Studio with `vswhere`.
+     - If needed, it asks the elevated helper ([`Invoke-VsElevated.ps1`](scripts/devbox/Invoke-VsElevated.ps1)) to install, update or modify it.
+     - It runs the staged smoke project, which opens the URL headed in Microsoft Edge and saves a screenshot, a video and a trace.
+     - It writes `result.json`.
+5. **Poll** ([`Get-DevBoxRunStatus.ps1`](scripts/devbox/Get-DevBoxRunStatus.ps1)): every `pollSeconds`, a task reports the run state, for up to `runMinutes` plus 15 minutes.
+6. **Complete** ([`Complete-DevBoxRun.ps1`](scripts/devbox/Complete-DevBoxRun.ps1)):
+   - Stops the run if it is still going, and deletes the token material and any pending helper request.
+   - Records facts that the agent cannot change: the scheduled task's result, `vswhere`, and whether any installer log says "Unable to download the channel manifest".
+   - Zips them with the run folder, without build output.
+7. **Fetch** ([`Read-DevBoxEvidence.ps1`](scripts/devbox/Read-DevBoxEvidence.ps1)):
+   - Tasks return the zip as base64 in 1 MB chunks.
+   - The host checks the zip's length and SHA-256 and refuses more than 40 MB. It then extracts the zip with the same entry checks as VM test runs.
+
+The Visual Studio helper is scheduled task `akadevmon-vs-elevated`. It runs as you at the highest run level, and your normal session may start it. It is the only elevation path, because nobody can answer UAC on an unattended box. It reads one JSON request from `C:\ProgramData\akadevmon\requests`, accepts only `install`, `update` or `modify`, and runs only the signed Visual Studio Installer. It is limited to the channel, edition, install path and components of the plan, and to `maxAttempts` runs.
+
+### Verification
+
+The host ignores the agent's own verdict in `result.json` and passes the run only when every check passes:
+
+| Check | Passes when |
+| --- | --- |
+| `facts` | `system/facts.json` was recorded for this run. |
+| `copilot-exit`, `copilot-task` | Copilot CLI and its scheduled task exited with 0. |
+| `finished-in-time` | The host did not have to stop the run. |
+| `visual-studio` | `vswhere` shows the configured channel, edition and path, complete and launchable, at the minimum version or later. |
+| `visual-studio-components` | `vswhere -requires` matches that instance. |
+| `visual-studio-manifest` | No installer log says "Unable to download the channel manifest". |
+| `playwright-png`, `playwright-webm`, `playwright-zip` | The screenshot, video and trace exist and have valid file signatures. |
+| `playwright-result` | The smoke test reports exit code 0 and a headed browser. |
+| `secret-scan` | No GitHub token, JWT or SAS signature pattern is found in any file, including inside the trace. |
+
+The Visual Studio checks run only when `visualStudio` is configured. An exit code of 0 from `setup.exe` is not enough, because `setup.exe update` can exit with 0 from a cached manifest without updating anything.
+
+### Security trade-offs
+
+- **Task parameters are not secret.** The Dev Center API returns them when a customization group is read, and the task log echoes them. They carry only the scripts, hashes and the encrypted token, never a token, password or SAS. The key that decrypts the token is new for every run and is deleted when the run completes.
+- **Copilot CLI runs as you, with `--allow-all`.** Anything the agent does, it does with your rights on the box and your GitHub token, and it uses AI credits. The handoff tells it what not to do, but that is an instruction, not a boundary.
+  - You are a local administrator on the box, so the helper limits what the agent is asked to elevate. It does not stop a determined process from elevating some other way.
+  - Run only on boxes you are prepared to reset.
+- **The evidence is partly produced by the agent.** The facts, `vswhere` output and installer-log scan come from SYSTEM tasks. The Playwright files are written by code that the agent runs, so the checks prove that they exist and are well formed, not how they were made.
+- **Playwright traces record network requests.** The secret scan covers common token formats in ASCII, UTF-8 and UTF-16 text, one level into zip files. It cannot prove that the evidence holds no secrets. Review the evidence before sharing it.
+
+### Not yet verified on a box
+
+The spike proved preparation, the token channel, an unattended Copilot CLI run, the elevated helper and headed Playwright on a disconnected box. These are still open:
+
+- **Unattended internal Visual Studio installs.** In the spike, the installer could not sign in to vsdrop when elevated ("UI is required"), although silent sign-in works at medium integrity. Until that is solved, expect the Visual Studio checks to fail when the box is below the minimum version. The plan warns about this.
+- **Task commands and groups:**
+  - The maximum length of a task command. Commands of 5.9 KB worked, and the largest command is now 6.2 KB.
+  - Customization groups with several tasks; staging uses one group with 7.
+- **The `latest` build version.** It is read from the channel manifest's `info.buildVersion`, and only major version 18 is supported.
+- **Leftover customization groups.** Groups accumulate on the box; this tool does not delete them. Each status or fetch task adds roughly a minute.
+- **The smoke project.** It has not been built on a box from this repository. It pins Microsoft.Playwright, but its transitive packages are not locked, and it targets whichever .NET SDK the box has.
+
 ## Run through Agency
 
 From this repository:
@@ -221,6 +378,8 @@ agency copilot --agent azure-dev-vm
 Ask the agent to provision the VM described by `.agency/azure-dev-vm.json`. It will run preflight, show the full Azure CLI plan and plan hash, and request explicit approval before applying it.
 
 To run headed tests on a provisioned VM, ask the agent to run the tests described by `.agency/vm-test-run.json`. A test run is planned and approved separately: approving a provisioning plan never approves a test run.
+
+To use a Dev Box instead, ask the agent for a Dev Box run described by `.agency/devbox.json`. It is also planned and approved separately.
 
 The existing GitHub MCP server may remain enabled. It is not used for Azure provisioning, and no additional MCP server is required.
 
@@ -323,9 +482,16 @@ az vm run-command delete --resource-group <resource-group> --vm-name <vm-name> -
 
 Evidence blobs stay in the container until a lifecycle management rule or a person deletes them.
 
+On a Dev Box, each run leaves the following behind:
+
+- `C:\ProgramData\akadevmon\runs\<run-id>` and `C:\ProgramData\akadevmon\verify\<run-id>\evidence.zip`, which an administrator on the box can delete;
+- its customization groups (`akadevmon-<run-id>-…`), which this tool does not delete.
+
+The scheduled tasks `akadevmon-copilot` and `akadevmon-vs-elevated` are reused by later runs. If apply is interrupted after Copilot CLI started, the error says whether the run was stopped and where its evidence is.
+
 ## Test
 
-Tests never contact Azure, vsdrop or Azure DevOps. They exercise local validation and deterministic planning. Apply logic, including test runs and evidence download, runs against a mocked Azure CLI, vsdrop and Azure DevOps requests against a fake HTTP handler, and argument passing is checked with a stand-in process. On Windows, VM-side scripts are also run under Windows PowerShell 5.1 to check that invalid input is rejected before anything changes. Pester 5 or later is required:
+Tests never contact Azure, Dev Center, GitHub, vsdrop or Azure DevOps. They exercise local validation and deterministic planning. Apply logic, including test runs, Dev Box runs and evidence download, runs against a mocked Azure CLI, vsdrop and Azure DevOps requests against a fake HTTP handler, and argument passing is checked with a stand-in process. On Windows, VM-side and box-side scripts are also parsed or run under Windows PowerShell 5.1, and box commands are round-tripped through `powershell.exe -EncodedCommand`. Pester 5 or later is required:
 
 ```powershell
 pwsh -NoProfile -Command "Import-Module Pester -MinimumVersion 5.0; Invoke-Pester -Path .\tests -Output Detailed"

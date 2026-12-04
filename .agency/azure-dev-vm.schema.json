@@ -17,6 +17,10 @@
     "$schema": {
       "type": "string"
     },
+    "target": {
+      "const": "vm",
+      "description": "Optional. Dev Box configurations use target devbox and .agency/devbox.schema.json."
+    },
     "schemaVersion": {
       "const": 1
     },

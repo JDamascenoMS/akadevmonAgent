@@ -1,0 +1,38 @@
+{
+  "$schema": "./devbox.schema.json",
+  "schemaVersion": 1,
+  "target": "devbox",
+  "tenantId": "72f988bf-86f1-41af-91ab-2d7cd011db47",
+  "devCenter": {
+    "endpoint": "https://72f988bf-86f1-41af-91ab-2d7cd011db47-devcenter-tfotz75rskxty-dc.westus3.devcenter.azure.com/",
+    "project": "VSVendors"
+  },
+  "devBox": {
+    "name": "akadevmon-spike-01",
+    "createIfMissing": false
+  },
+  "copilotCli": {
+    "version": "1.0.120",
+    "sha256": "fd14f744843ef871b0e6cf4f8aed57b50d7a6fcead6ec35ce8394e4930f2dc53"
+  },
+  "visualStudio": {
+    "majorVersion": 18,
+    "channel": "IntPreview",
+    "edition": "Enterprise",
+    "workloads": [
+      "Microsoft.VisualStudio.Workload.ManagedDesktop"
+    ],
+    "components": [],
+    "includeRecommended": false,
+    "minimumVersion": "latest",
+    "maxAttempts": 2
+  },
+  "playwright": {
+    "smokeUrl": "https://playwright.dev"
+  },
+  "timeouts": {
+    "runMinutes": 120,
+    "taskMinutes": 20,
+    "pollSeconds": 60
+  }
+}

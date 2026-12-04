@@ -17,6 +17,10 @@
     "$schema": {
       "type": "string"
     },
+    "target": {
+      "const": "vm",
+      "description": "Optional. Dev Box configurations use target devbox and .agency/devbox.schema.json."
+    },
     "schemaVersion": {
       "const": 1
     },
@@ -186,7 +190,97 @@
             "components",
             "includeRecommended"
           ],
+          "if": {
+            "properties": {
+              "source": {
+                "const": "internal"
+              }
+            },
+            "required": [
+              "source"
+            ]
+          },
+          "then": {
+            "required": [
+              "internal"
+            ]
+          },
+          "else": {
+            "not": {
+              "required": [
+                "internal"
+              ]
+            }
+          },
           "properties": {
+            "source": {
+              "enum": [
+                "public",
+                "internal"
+              ],
+              "default": "public"
+            },
+            "internal": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "majorVersion",
+                "channel",
+                "build"
+              ],
+              "properties": {
+                "majorVersion": {
+                  "enum": [
+                    17,
+                    18
+                  ]
+                },
+                "channel": {
+                  "enum": [
+                    "int.main",
+                    "IntPreview"
+                  ]
+                },
+                "build": {
+                  "oneOf": [
+                    {
+                      "const": "latest"
+                    },
+                    {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "dropCommit",
+                        "dropId",
+                        "bootstrapperSha256",
+                        "preinstallBuild",
+                        "preinstallSha256"
+                      ],
+                      "properties": {
+                        "dropCommit": {
+                          "type": "string",
+                          "pattern": "^[0-9a-f]{40}$"
+                        },
+                        "dropId": {
+                          "type": "string",
+                          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+                        },
+                        "bootstrapperSha256": {
+                          "$ref": "#/$defs/sha256"
+                        },
+                        "preinstallBuild": {
+                          "type": "string",
+                          "pattern": "^[1-9][0-9]{0,11}$"
+                        },
+                        "preinstallSha256": {
+                          "$ref": "#/$defs/sha256"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            },
             "edition": {
               "enum": [
                 "Enterprise",
@@ -246,6 +340,46 @@
           "pattern": "^[A-Za-z][A-Za-z0-9 _./+-]{1,63}$"
         }
       }
+    },
+    "interactiveTestSession": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "enabled",
+        "username"
+      ],
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "username": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9]{2,19}$"
+        }
+      }
+    },
+    "evidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "storageAccountResourceId",
+        "containerName",
+        "identityResourceId"
+      ],
+      "properties": {
+        "storageAccountResourceId": {
+          "type": "string",
+          "pattern": "^/subscriptions/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/resourceGroups/[A-Za-z0-9][A-Za-z0-9._()-]{0,88}[A-Za-z0-9_]/providers/Microsoft\\.Storage/storageAccounts/[a-z0-9]{3,24}$"
+        },
+        "containerName": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$"
+        },
+        "identityResourceId": {
+          "type": "string",
+          "pattern": "^/subscriptions/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/resourceGroups/[A-Za-z0-9][A-Za-z0-9._()-]{0,88}[A-Za-z0-9_]/providers/Microsoft\\.ManagedIdentity/userAssignedIdentities/[A-Za-z0-9][A-Za-z0-9_-]{2,127}$"
+        }
+      }
     }
   },
   "$defs": {
@@ -253,6 +387,10 @@
       "type": "string",
       "format": "uuid",
       "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-5][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$"
+    },
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
     },
     "resourceName": {
       "type": "string",

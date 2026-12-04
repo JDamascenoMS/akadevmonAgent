@@ -1,3 +1,4 @@
+#Requires -Version 7.4
 [CmdletBinding(DefaultParameterSetName = 'Plan')]
 param(
     [Parameter(Mandatory)]
@@ -28,7 +29,10 @@ $config = Assert-Config -ConfigPath $ConfigPath
 if (-not $Offline) {
     Invoke-AzurePreflight -Config $config
 }
-$generatedPlan = New-AzureDevVmPlan -Config $config
+# A 'latest' internal build is resolved again on every run, so a newer build
+# changes the plan hash and requires a new approval.
+$visualStudioBuild = Resolve-VisualStudioBuild -Config $config -Offline:$Offline
+$generatedPlan = New-AzureDevVmPlan -Config $config -VisualStudioBuild $visualStudioBuild
 
 if ($Apply) {
     $completed = Invoke-AzureDevVmPlan -Plan $generatedPlan -ExpectedPlanHash $ExpectedPlanHash
@@ -50,6 +54,23 @@ Write-Output "Plan hash: $($generatedPlan.planHash)"
 Write-Output "Target: $($generatedPlan.resourceId)"
 if ($Offline) {
     Write-Warning 'Offline plan: Azure authentication, resource availability, permissions, networking, and collisions were not checked.'
+}
+foreach ($warning in $generatedPlan.warnings) {
+    Write-Warning $warning
+}
+if ($visualStudioBuild) {
+    Write-Output ''
+    Write-Output ("Visual Studio: internal {0} {1} {2}, drop {3}/{4}" -f
+        $visualStudioBuild.majorVersion, $visualStudioBuild.channel, $visualStudioBuild.edition,
+        $visualStudioBuild.dropCommit, $visualStudioBuild.dropId)
+    Write-Output 'To keep this exact build, set toolchain.visualStudio.internal.build to:'
+    Write-Output ([ordered]@{
+        dropCommit         = $visualStudioBuild.dropCommit
+        dropId             = $visualStudioBuild.dropId
+        bootstrapperSha256 = $visualStudioBuild.bootstrapperSha256
+        preinstallBuild    = $visualStudioBuild.preinstallBuild
+        preinstallSha256   = $visualStudioBuild.preinstallSha256
+    } | ConvertTo-Json)
 }
 Write-Output ''
 foreach ($command in $generatedPlan.commands) {

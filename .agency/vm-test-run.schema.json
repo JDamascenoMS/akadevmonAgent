@@ -1,0 +1,135 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.microsoft.com/agency/vm-test-run/v1.json",
+  "title": "Agency headed Playwright test run on an Azure development VM",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "source",
+    "test"
+  ],
+  "properties": {
+    "$schema": {
+      "type": "string"
+    },
+    "schemaVersion": {
+      "const": 1
+    },
+    "source": {
+      "description": "Azure DevOps Git repository that contains the Microsoft.Playwright for .NET test project.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "tenantId",
+        "organization",
+        "project",
+        "repository",
+        "ref"
+      ],
+      "properties": {
+        "tenantId": {
+          "description": "Microsoft Entra tenant of the Azure DevOps organization.",
+          "$ref": "#/$defs/guid"
+        },
+        "organization": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9](?:[A-Za-z0-9-]{0,48}[A-Za-z0-9])?$"
+        },
+        "project": {
+          "description": "Project name or ID. Use the ID for names that contain spaces.",
+          "$ref": "#/$defs/azureDevOpsName"
+        },
+        "repository": {
+          "description": "Repository name or ID. Use the ID for names that contain spaces.",
+          "$ref": "#/$defs/azureDevOpsName"
+        },
+        "ref": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "commit"
+              ],
+              "properties": {
+                "commit": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{40}$"
+                }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "branch"
+              ],
+              "properties": {
+                "branch": {
+                  "description": "Resolved to a commit when planning; the commit is part of the approval hash.",
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9._/-]{1,200}$"
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    "test": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "projectPath",
+        "browser",
+        "timeoutMinutes"
+      ],
+      "properties": {
+        "projectPath": {
+          "description": "Repository-relative path of the test project.",
+          "type": "string",
+          "maxLength": 200,
+          "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]*(?:/[A-Za-z0-9_.-]+)*\\.csproj$"
+        },
+        "settingsPath": {
+          "description": "Optional repository-relative .runsettings file.",
+          "type": "string",
+          "maxLength": 200,
+          "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]*(?:/[A-Za-z0-9_.-]+)*\\.runsettings$"
+        },
+        "filter": {
+          "description": "Optional dotnet test --filter expression.",
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.=!~&|() ,-]{1,256}$"
+        },
+        "browser": {
+          "description": "msedge uses the Microsoft Edge installed on the VM; the others are installed by Playwright for the test user.",
+          "enum": [
+            "chromium",
+            "msedge",
+            "firefox",
+            "webkit"
+          ]
+        },
+        "timeoutMinutes": {
+          "description": "Limit for restoring, building and running the tests.",
+          "type": "integer",
+          "minimum": 5,
+          "maximum": 240
+        }
+      }
+    }
+  },
+  "$defs": {
+    "guid": {
+      "type": "string",
+      "format": "uuid",
+      "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-5][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$"
+    },
+    "azureDevOpsName": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
+    }
+  }
+}

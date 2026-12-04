@@ -2331,6 +2331,7 @@ $script:DevBoxMaxEvidenceBytes = 40MB
 $script:DevBoxMaxScanBytes = 64MB
 $script:DevBoxRunIdPattern = '^\d{8}-\d{6}-[0-9a-f]{4}$'
 $script:DevBoxGroupPollSeconds = 15
+$script:DevBoxLogAttempts = 18
 $script:DevBoxSystemScripts = [ordered]@{
     Initialize = 'scripts/devbox/Initialize-DevBox.ps1'
     Write      = 'scripts/devbox/Write-DevBoxFile.ps1'
@@ -2706,16 +2707,27 @@ function Invoke-DevBoxTaskGroup {
         }
 
         $log = $null
-        for ($try = 1; $try -le 8; $try++) {
-            $raw = Invoke-AzCommand -Arguments (@('devcenter', 'dev', 'customization-task', 'show-logs') + $groupArguments +
-                @('--customization-group-name', $Name, '--customization-task-id', $taskId, '--only-show-errors'))
-            $log = ConvertFrom-DevBoxTaskLog -Raw $raw
-            if ($null -ne $log.ExitCode -and $log.Ended) {
-                break
+        for ($try = 1; $try -le $script:DevBoxLogAttempts; $try++) {
+            try {
+                $raw = Invoke-AzCommand -Arguments (@('devcenter', 'dev', 'customization-task', 'show-logs') + $groupArguments +
+                    @('--customization-group-name', $Name, '--customization-task-id', $taskId, '--only-show-errors'))
+                $log = ConvertFrom-DevBoxTaskLog -Raw $raw
+                if ($null -ne $log.ExitCode -and $log.Ended) {
+                    break
+                }
             }
-            if ($try -lt 8) {
+            catch {
+                # Dev Center answers 204 No Content until the log of a finished task is available.
+                if ($_.Exception.Message -notmatch "invalid status 'No Content'") {
+                    throw
+                }
+            }
+            if ($try -lt $script:DevBoxLogAttempts) {
                 Wait-DevBoxInterval -Seconds 10
             }
+        }
+        if ($null -eq $log) {
+            throw "The log of $displayName in customization group '$Name' was not available after $script:DevBoxLogAttempts attempts."
         }
         if (-not $NoLog -and $Context.HostDirectory) {
             $logText = @("# $Name $displayName exit=$($log.ExitCode) ended=$($log.Ended)") + $log.Lines + $log.Other

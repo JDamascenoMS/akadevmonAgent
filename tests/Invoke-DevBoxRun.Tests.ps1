@@ -631,7 +631,16 @@ Describe 'Dev Box customization groups' {
                     return ''
                 }
                 'show' { return $script:showResponses.Dequeue() }
-                'show-logs' { return $script:logResponses.Dequeue() }
+                'show-logs' {
+                    $response = $script:logResponses.Dequeue()
+                    if ($response -ceq '<204>') {
+                        throw "Azure CLI failed (exit 1): az devcenter dev customization-task show-logs`nERROR: Operation returned an invalid status 'No Content'"
+                    }
+                    if ($response -ceq '<403>') {
+                        throw "Azure CLI failed (exit 1): az devcenter dev customization-task show-logs`nERROR: (Forbidden) Access denied."
+                    }
+                    return $response
+                }
             }
             throw "Unexpected az call: $($Arguments -join ' ')"
         }
@@ -661,6 +670,32 @@ Describe 'Dev Box customization groups' {
             $Arguments[3] -ceq 'create' -and ($Arguments -join ' ') -like '*--dev-box-name akadevmon-spike-01 --user-id me --name akadevmon-test-1 --tasks @*'
         }
         Should -Invoke -ModuleName AzureDevVm Wait-DevBoxInterval -Times 1 -Exactly -ParameterFilter { $Seconds -eq 10 }
+    }
+
+    It 'retries while the log is not available yet' {
+        $script:showResponses.Enqueue((New-TestGroupJson -Status 'Succeeded'))
+        $script:logResponses.Enqueue('<204>')
+        $script:logResponses.Enqueue('<204>')
+        $script:logResponses.Enqueue((New-TestTaskLog -Lines @('ready')))
+
+        (Invoke-TestTaskGroup)['initialize'] | Should -Be @('ready')
+        Should -Invoke -ModuleName AzureDevVm Wait-DevBoxInterval -Times 2 -Exactly -ParameterFilter { $Seconds -eq 10 }
+    }
+
+    It 'fails when the log never becomes available' {
+        $script:showResponses.Enqueue((New-TestGroupJson -Status 'Succeeded'))
+        1..18 | ForEach-Object { $script:logResponses.Enqueue('<204>') }
+
+        { Invoke-TestTaskGroup } | Should -Throw '*was not available after 18 attempts*'
+    }
+
+    It 'does not retry other log errors' {
+        $script:showResponses.Enqueue((New-TestGroupJson -Status 'Succeeded'))
+        $script:logResponses.Enqueue('<403>')
+        $script:logResponses.Enqueue((New-TestTaskLog -Lines @('unused')))
+
+        { Invoke-TestTaskGroup } | Should -Throw '*Access denied*'
+        $script:logResponses.Count | Should -Be 1
     }
 
     It 'stops when the box has no user session' {

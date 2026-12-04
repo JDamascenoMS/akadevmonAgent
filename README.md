@@ -357,15 +357,20 @@ The Visual Studio checks run only when `visualStudio` is configured. An exit cod
 
 ### Not yet verified on a box
 
-The spike proved preparation, the token channel, an unattended Copilot CLI run, the elevated helper and headed Playwright on a disconnected box. These are still open:
+The spike proved preparation, the token channel, an unattended Copilot CLI run, the elevated helper and headed Playwright on a disconnected box. On 2026-12-04 a full run of this tool passed all checks on `akadevmon-spike-01`:
+- It took about 12 minutes end to end. Copilot CLI took 1.5 minutes and 3.19 AI credits.
+- Staging used 7 tasks in one group, and the largest command was 6.2 KB. Both worked.
+- The smoke project built and ran on the box.
+- The resolved `latest` build matched the installed build.
+- The box already had that build, so Visual Studio was not installed or updated.
+
+These are still open:
 
 - **Unattended internal Visual Studio installs.** In the spike, the installer could not sign in to vsdrop when elevated ("UI is required"), although silent sign-in works at medium integrity. Until that is solved, expect the Visual Studio checks to fail when the box is below the minimum version. The plan warns about this.
-- **Task commands and groups:**
-  - The maximum length of a task command. Commands of 5.9 KB worked, and the largest command is now 6.2 KB.
-  - Customization groups with several tasks; staging uses one group with 7.
+- **The maximum length of a task command.** The host refuses commands over 7,500 characters; the limit Dev Center enforces is unknown.
 - **The `latest` build version.** It is read from the channel manifest's `info.buildVersion`, and only major version 18 is supported.
 - **Leftover customization groups.** Groups accumulate on the box; this tool does not delete them. Each status or fetch task adds roughly a minute.
-- **The smoke project.** It has not been built on a box from this repository. It pins Microsoft.Playwright, but its transitive packages are not locked, and it targets whichever .NET SDK the box has.
+- **The smoke project's dependencies.** It pins Microsoft.Playwright, but its transitive packages are not locked, and it targets whichever .NET SDK the box has.
 
 ## Run through Agency
 

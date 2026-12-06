@@ -10,7 +10,12 @@ This folder lets you continue on another machine. The work came from a local Cop
 
 - **Branch:** the work is now on **`main`**. It was fast-forwarded from the PR branch `jdamascenoms-internal-vs-headed-playwright`, which points at the same commit; that push merges [JDamascenoMS/akadevmonAgent#2](https://github.com/JDamascenoMS/akadevmonAgent/pull/2).
 - **Last finished commit:** `ecceab4`. The VM target, Dev Box target and live run 2 passed, with 392/392 Pester tests.
-- **The WIP commit on top:** System-only Dev Box steps from the Wave 0 findings. **It is not finished** (see "Code state"), and some tests fail.
+- **The System-only commits on top:** System-only Dev Box steps from the Wave 0 findings.
+  - `185cf90`: the code.
+  - `5fc7512`: the tests, with a mocked az.
+  - `c2c4abb`: README and agent docs.
+
+  They are on the local branch `v-jdamasceno-finish-system-only-devbox-wip`, which is not pushed yet. The code is finished and tested offline (477/477 Pester tests), **but it has never run live** (see "Code state").
 - **Docs in this folder:**
   - `plan-internal-vs-headed-playwright.md`: the main living plan (design, phases, decisions, spike-01 results).
   - `akadevmon-bundle.example.md`: the proposed declarative bundle (machine → Windows and localization → SDK → VS → tests). The appendix lists what PR #2 supports and what spike-02 proved.
@@ -27,21 +32,22 @@ This folder lets you continue on another machine. The work came from a local Cop
    - The .NET SDK, only if you build the smoke project locally.
 3. Sign in: `az login --tenant 72f988bf-86f1-41af-91ab-2d7cd011db47`. The vsdrop token and Dev Center both use this account.
 4. Run the tests: `Invoke-Pester ./tests -Output Detailed`. The Dev Box tests are in `tests/Invoke-DevBoxRun.Tests.ps1`.
-5. Read "Code state" below, then finish the work in progress.
+5. Read "Code state" below, then continue with "Next steps".
 
-## Code state (WIP commit)
+## Code state (System-only steps)
 
 **Summary:**
 - The five items below and the VS-as-SYSTEM guard are implemented in the module, box scripts, schema and entry script.
-- Only item 1 (escalation) has tests.
-- Nothing from this commit has run live.
-- `README.md` and the agent docs are not updated yet.
+- Every item has tests with a mocked az (see "Tests written").
+- The smoke project compiles.
+- `README.md` and both agent docs describe both modes.
+- Nothing from these commits has run live.
 
 `playwright.browser` selects the mode: `chromium` is a System-only run (no user session, no Copilot CLI), and `msedge` is the existing user-session run.
 
 ### Per file
 
-- **`scripts/AzureDevVm.psm1`.** Left: tests for everything except the escalation. Done:
+- **`scripts/AzureDevVm.psm1`:**
   - **Escalation in `Invoke-DevBoxTaskGroup`:**
     - A nudge group after 180 s of `NotStarted`.
     - A restart after 300 s more, at most 2 restarts, and only in System mode; user-mode runs never restart.
@@ -66,8 +72,8 @@ This folder lets you continue on another machine. The work came from a local Cop
     - `dotnet-sdk`.
     - `windows-locale`: the UI language may be the neutral prefix, e.g. `ja`.
     - Playwright `browser` and `headed`.
-- **`scripts/Invoke-DevBoxRun.ps1`.** Done: resolves the SDKs and prints the mode, browser, NuGet sources, SDKs and Windows settings. Left: tests.
-- **`.agency/devbox.schema.json`.** Done: `playwright.browser`, `headless` and `nugetSources`; `dotnetSdks`; `windows`; `copilotCli` is optional. Left: rejection tests.
+- **`scripts/Invoke-DevBoxRun.ps1`.** Resolves the SDKs and prints the mode, browser, NuGet sources, SDKs and Windows settings.
+- **`.agency/devbox.schema.json`.** Adds `playwright.browser`, `headless` and `nugetSources`; `dotnetSdks`; `windows`. `copilotCli` is optional.
 - **`.agency/devbox.system.example.json` (new).** A System-only example: Chromium, the feed proxy, SDK 10.0.404, ja-JP. Its offline plan builds.
 - **`scripts/devbox/Initialize-DevBox.ps1`.** `-Mode System` prepares only the folders and ACLs, then prints `SYSTEM_OK`.
 - **`scripts/devbox/Invoke-DevBoxSmoke.ps1` (new).** The System smoke:
@@ -80,65 +86,90 @@ This folder lets you continue on another machine. The work came from a local Cop
 - **`scripts/devbox/Invoke-VsElevated.ps1`.** The guard: it refuses to run as SYSTEM.
 - **`scripts/devbox/smoke/Program.cs`.**
   - Adds the `install` passthrough, `AKADEVMON_CHANNEL` and `AKADEVMON_HEADLESS`, and records `browser` in `pw-result.json`.
-  - **Not compiled locally.**
+  - **Compiles** with 0 warnings and 0 errors in both modes:
+    - System mode: with the generated `global.json` (SDK 10.0.404) and the generated feed-proxy `nuget.config`.
+    - User mode: with the default SDK (11.0.100).
 - **`scripts/devbox/smoke/nuget.config`.** Deleted. It is now generated from `nugetSources`; the default is the feed proxy.
 - **`scripts/devbox/HANDOFF.template.md`.** The on-box agent must not modify `global.json`.
-- **`tests/Invoke-DevBoxRun.Tests.ps1`.** 9 escalation tests were added.
-- **Not updated yet:**
-  - `README.md` (Dev Box section).
-  - `agents/azure-dev-vm.md` and `.github/agents/azure-dev-vm.md`. Keep these two byte-identical.
+- **`tests/Invoke-DevBoxRun.Tests.ps1`.** 85 tests were added: 9 for the escalation and 76 for the rest (see "Tests written").
+- **`README.md`.** The Dev Box section covers both modes:
+  - setup;
+  - the new config fields;
+  - the plan hash;
+  - the System-only steps on the box;
+  - the NotStarted nudge and restart;
+  - the new evidence checks;
+  - security trade-offs;
+  - what is not yet verified;
+  - cleanup.
+- **`agents/azure-dev-vm.md` and `.github/agents/azure-dev-vm.md`.** Both describe the two modes, and they are byte-identical.
 
-### Failing tests
+### Fixed tests (stale assertions)
 
-3 tests fail, all on count assertions that still expect the old values (the code is not wrong):
-- **"builds a stable plan from a pinned configuration":** expects 12 artifacts, gets 11, because the static `nuget.config` is gone.
-- **"renders the handoff and prompt for a run":** the run-file order changed; `run/smoke/nuget.config` is now last.
+3 tests failed at `185cf90`. In each case the code was right and the assertion still expected the old values, so only the tests changed:
+- **"builds a stable plan from a pinned configuration":** it expected 12 artifacts, but there are now 11 because the static `nuget.config` is gone.
+- **"renders the handoff and prompt for a run":** the run-file order changed; the generated `run/smoke/nuget.config` is now last.
 - **"parse with the Windows PowerShell 5.1 parser":** there are now 12 box scripts, not 8.
 
-### Tests to write
+### Tests written
 
-All with a mocked az and no network:
+All of these mock az and use no network. They are in the `Dev Box System-only runs` Describe, plus guards in `Dev Box scripts`.
 
-1. **Escalation:** done.
-2. **Chromium System mode:**
-   - **Config rejections:**
-     - chromium with `visualStudio`, or with `copilotCli`.
-     - msedge without `copilotCli`, with `windows`, or with `headless: true`.
-   - **System plan:** the artifacts and steps; no Copilot CLI or handoff; the hash changes with browser or headless.
-   - **System apply flow:** no token; `SYSTEM_OK`; the `-smoke` group; `host-facts.json`.
-   - **Evidence:** `smoke`, and the `playwright-result` browser and headed checks.
-   - **Apply mock:**
-     - It must handle the stages `sdk`, `smoke`, `lang-start*`, `lang-status-*`, `locale` and `locale-verify`.
-     - Mock `Restart-DevBox` and `Wait-DevBoxInterval`.
-3. **NuGet sources:**
-   - `Format-DevBoxNugetConfig`: the output, XML escaping, rejected URLs.
-   - The default source.
-   - The hash changes with the sources.
-4. **.NET SDK:**
-   - `Resolve-DevBoxDotnetSdk`: pinned, `latest`, offline without a SHA-512, a SHA mismatch, a bad URL.
+1. **Escalation:** 9 tests (in `Dev Box customization groups`).
+2. **Configuration:**
+   - The System-only example is accepted.
+   - Mode rules are rejected before the schema: chromium with `visualStudio` or `copilotCli`; msedge without `copilotCli`, with `windows` or with `headless: true`.
+   - SDK rules are rejected: the same channel twice, a version outside its channel, a SHA-512 with `latest`.
+   - The schema rejects an `http` or query-string NuGet source and a time zone with a quote.
+3. **Plan:**
+   - The offline plan has no Copilot CLI, Visual Studio or handoff.
+   - The hash changes with headless, the NuGet sources, the SDK version or SHA-512, the display language and the time zone.
+   - The feed proxy is the default source.
+   - Unconfigured SDK and Windows steps are left out.
+   - Visual Studio is refused without the config check.
+   - SDKs must be resolved.
+   - The staged `global.json` and `nuget.config` are correct.
+   - The smoke task gets the right parameters, and init runs with `-Mode System`.
+   - The entry script prints the plan.
+4. **NuGet sources:** these are refused: `http`, XML markup, a space, a query string, credentials, a local folder. The generated `nuget.config` lists only the planned sources, after `<clear/>`.
+5. **.NET SDKs:**
+   - `Resolve-DevBoxDotnetSdk`: `latest`, a pinned SHA-512 check, bad metadata, and offline with and without pins.
    - `Format-DevBoxGlobalJson`.
-   - `Invoke-DevBoxSdkStep`: present vs installed.
-   - Evidence `dotnet-sdk`.
-5. **Windows:**
-   - `Invoke-DevBoxWindowsStep`:
-     - running then done;
-     - an interrupted start retried, up to 3 starts;
-     - failed, with the `NOTE:` lines;
-     - the planned restart;
-     - the verify facts.
-   - Evidence `windows-locale`, including the `ja` prefix.
-6. **Guard:**
-   - System-mode scripts contain no `setup.exe`, `vs_installer` or `vs_*.exe`.
-   - `Invoke-VsElevated.ps1` has the IsSystem refusal.
-   - Config rejects chromium with `visualStudio`.
+   - `Invoke-DevBoxSdkStep`: present vs installed, and an unconfirmed version.
+6. **Windows settings** (`Invoke-DevBoxWindowsStep`):
+   - The full flow: language, apply, restart, verify.
+   - An interrupted install starts again, and the step gives up after 3 starts.
+   - A failed install reports its `NOTE:` lines.
+   - The step gives up after 60 min.
+   - The step stops on an unknown language state, settings that were not applied, a box that does not come back after the restart, and settings that were not read back.
+7. **Evidence:**
+   - A good run passes, and the neutral UI language (`ja`) is accepted.
+   - Headed vs headless is checked.
+   - These fail the run: a smoke step, SDK or locale mismatch, or the wrong browser.
+8. **Apply** (mocked `Restart-DevBox` and `Wait-DevBoxInterval`):
+   - A full System run uses no token and no user session, and writes `host-facts.json`.
+   - A run with no SDK or Windows settings skips those steps.
+   - A failed smoke test is reported.
+   - Evidence is collected when the smoke task does not finish.
+9. **Guards:**
+   - No System-only script starts the VS Installer.
+   - `Invoke-VsElevated.ps1` refuses SYSTEM before it touches the installer.
+   - The VS helper is registered only in User mode.
+
+A mutation check made 9 temporary changes to the module and box scripts. The tests caught all 9, and the files were then restored. **The tests found no code bugs.**
 
 ### Test command and result
 
 ```powershell
-pwsh -NoProfile -Command "Import-Module Pester -MinimumVersion 5.0; Invoke-Pester -Path ./tests/Invoke-DevBoxRun.Tests.ps1 -Output Detailed"
+pwsh -NoProfile -Command "Import-Module Pester -MinimumVersion 5.0; Invoke-Pester -Path ./tests -Output Detailed"
 ```
 
-At this commit: **109 passed, 3 failed** (112 tests). The full suite (`./tests`) was not run.
+At `c2c4abb`, with Pester 6.1.0 on PowerShell 7.7:
+- **477/477 passed** in about 90 s.
+- `Invoke-AzureDevVm.Tests.ps1`: 289.
+- `Invoke-DevBoxRun.Tests.ps1`: 188.
+
+If you run the suite from a harness that leaves stdin open, give it stdin from an empty file (for example `Start-Process -RedirectStandardInput`). Otherwise the tests that start `powershell.exe` can hang.
 
 ### Unproven
 
@@ -216,7 +247,7 @@ These are the Dev Box product gaps found on spike-02 (evidence in `test-plan-bun
 
 ## Next steps
 
-1. Finish the work in progress above, then fix and add the Pester tests (mocked az; no live calls).
+1. ~~Finish the work in progress above, then fix and add the Pester tests (mocked az; no live calls).~~ Done; see "Code state". A first live System-only run (for example `.agency/devbox.system.example.json`) still has to prove the flow and the items under "Unproven".
 2. **Needs one connect to spike-02.** Sign in, open the VS Installer and sign in there, then disconnect without signing out. Then run the user-session tests: 0.1 resume and product run, 1.1 int.main install, 0.4 user part, 0.6 UI capture, 1.3.
 3. Write the bundle parser and schema (`akadevmon-bundle.example.md`).
 4. Remaining waves:

@@ -1,0 +1,56 @@
+[CmdletBinding()]
+param(
+  [Parameter(Mandatory)][string]$Name,
+  [Parameter(Mandatory)][string]$ScriptPath,
+  [hashtable]$Replace = @{},
+  [string]$DevBox = 'akadevmon-spike-02',
+  [string]$Project = 'VSVendors',
+  [string]$Endpoint = 'https://72f988bf-86f1-41af-91ab-2d7cd011db47-devcenter-tfotz75rskxty-dc.westus3.devcenter.azure.com/',
+  [int]$TimeoutSec = 1800
+)
+# Runs one box script as a System customization task and returns its output lines (sorted by L00000: prefix when present).
+$ErrorActionPreference = 'Stop'
+$here = $PSScriptRoot
+$az = 'C:\Program Files\Microsoft SDKs\Azure\CLI2\wbin\az.cmd'
+$dc = @('--endpoint', $Endpoint, '--project', $Project, '--dev-box-name', $DevBox, '--user-id', 'me')
+
+$script = Get-Content $ScriptPath -Raw
+foreach ($k in $Replace.Keys) { $script = $script.Replace($k, [string]$Replace[$k]) }
+$errs = $null
+[void][Management.Automation.Language.Parser]::ParseInput($script, [ref]$null, [ref]$errs)
+if ($errs.Count) { throw "parse error: $($errs[0].Message) at line $($errs[0].Extent.StartLineNumber)" }
+
+$ms = [IO.MemoryStream]::new()
+$gz = [IO.Compression.GZipStream]::new($ms, [IO.Compression.CompressionMode]::Compress)
+$bytes = [Text.Encoding]::UTF8.GetBytes($script); $gz.Write($bytes, 0, $bytes.Length); $gz.Close()
+$b64 = [Convert]::ToBase64String($ms.ToArray())
+$cmd = "`$b=[Convert]::FromBase64String('$b64');`$ms=New-Object IO.MemoryStream(,`$b);`$gz=New-Object IO.Compression.GZipStream(`$ms,[IO.Compression.CompressionMode]::Decompress);`$sr=New-Object IO.StreamReader(`$gz);Invoke-Expression `$sr.ReadToEnd()"
+if ($cmd.Length -gt 7500) { throw "command too long ($($cmd.Length))" }
+$group = "akadevmon-$Name-$(Get-Date -Format 'HHmmss')".ToLower()
+$tasksFile = Join-Path $here "tasks-$group.json"
+ConvertTo-Json -InputObject @(@{ name = '~/powershell'; displayName = $Name; runAs = 'System'; parameters = @{ command = $cmd } }) -Depth 5 | Set-Content -Encoding utf8 $tasksFile
+Push-Location $here
+try { $null = & $az devcenter dev customization-group create @dc --name $group --tasks "@tasks-$group.json" -o json --only-show-errors 2>&1 }
+finally { Pop-Location; Remove-Item $tasksFile -Force -ErrorAction SilentlyContinue }
+if ($LASTEXITCODE) { throw "customization-group create $group failed" }
+
+$deadline = (Get-Date).AddSeconds($TimeoutSec)
+do {
+  Start-Sleep 15
+  $g = & $az devcenter dev customization-group show @dc --name $group -o json --only-show-errors 2>$null | ConvertFrom-Json
+} while ($g.status -notin 'Succeeded', 'Failed', 'ValidationFailed' -and (Get-Date) -lt $deadline)
+
+$lines = @()
+for ($try = 1; $try -le 18; $try++) {
+  $raw = & $az devcenter dev customization-task show-logs @dc --customization-group-name $group --customization-task-id $g.tasks[0].id --only-show-errors 2>$null | Out-String
+  $i = $raw.IndexOf('"[')
+  if ($i -ge 0) {
+    $text = $raw.Substring($i).Trim() | ConvertFrom-Json
+    $lines = @(($text -split "`n") | ForEach-Object { $_ -replace '^\[[^\]]+\] ?', '' } | Where-Object { $_ -and $_ -notmatch '^Running command ' })
+    if ($g.status -ne 'Succeeded' -or ($lines -match 'PROBE_END')) { break }
+  }
+  Start-Sleep 10
+}
+if ($lines -match '^L\d{5}:') { $lines = @($lines | Where-Object { $_ -match '^L\d{5}:' } | Sort-Object) }
+$lines | Set-Content -Encoding utf8 (Join-Path $here "$group.log")
+[pscustomobject]@{ Group = $group; Status = $g.status; Lines = $lines }

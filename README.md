@@ -1,6 +1,6 @@
 # Agency Azure Development VM Agent
 
-This repository contains an Agency-compatible GitHub Copilot agent that plans and provisions a private Azure Windows development VM. It installs selected .NET SDKs and Visual Studio workloads, enables Microsoft Entra sign-in, assigns VM-scoped login roles, and configures auto-shutdown. Visual Studio comes from the public 2022 release or, optionally, from an [internal build](#internal-visual-studio-builds). Optionally, a local test user signs in automatically so that [headed Playwright tests](#headed-test-runs) can run on the VM and upload their evidence. The same Visual Studio and headed Playwright work can instead run unattended on an existing [Microsoft Dev Box](#microsoft-dev-box-runs), driven by GitHub Copilot CLI on the box.
+This repository contains an Agency-compatible GitHub Copilot agent that plans and provisions a private Azure Windows development VM. It installs selected .NET SDKs and Visual Studio workloads, enables Microsoft Entra sign-in, assigns VM-scoped login roles, and configures auto-shutdown. Visual Studio comes from the public 2022 release or, optionally, from an [internal build](#internal-visual-studio-builds). Optionally, a local test user signs in automatically so that [headed Playwright tests](#headed-test-runs) can run on the VM and upload their evidence. The same Visual Studio and headed Playwright work can instead run unattended on an existing [Microsoft Dev Box](#microsoft-dev-box-runs), driven by GitHub Copilot CLI on the box. A System-only Dev Box run needs no user session or Copilot CLI: it installs pinned .NET SDKs and Windows language settings as SYSTEM, then runs the smoke test in Playwright's bundled Chromium.
 
 It can run directly as a repository agent or be installed as an Agency/Copilot plugin.
 
@@ -22,7 +22,12 @@ It can run directly as a repository agent or be installed as an Agency/Copilot p
 - Provisioning stops on the first failure and reports partial state. It never silently deletes resources.
 - The optional interactive test user is a local non-administrator whose password is generated on the VM and stored only as an LSA secret. See [Interactive test session](#interactive-test-session).
 - Headed test runs are a separate entry point with their own plan and approval hash, which covers the resolved commit. Test code runs only as the test user and is treated as untrusted by the SYSTEM-side script and by the host that extracts its evidence. See [Headed test runs](#headed-test-runs).
-- Dev Box runs are a third entry point with their own configuration, plan and approval hash. The only Azure changes they make are starting the box (or creating it, when configured) and adding customization tasks to it. Your GitHub token reaches the box only encrypted to a one-run key, and the host verifies the result from facts recorded by SYSTEM rather than from the on-box agent's report. See [Microsoft Dev Box runs](#microsoft-dev-box-runs).
+- Dev Box runs are a third entry point with their own configuration, plan and approval hash. The only Azure changes they make are the following:
+  - starting the box, or creating it when configured;
+  - restarting it in System-only runs, for a `windows` step or to release a stuck customization group;
+  - adding customization tasks to it.
+
+  In user-session runs, your GitHub token reaches the box only encrypted to a one-run key. System-only runs use no token. Either way, the host verifies the result from facts recorded by SYSTEM rather than from the on-box agent's report. See [Microsoft Dev Box runs](#microsoft-dev-box-runs).
 
 ## Prerequisites
 
@@ -215,43 +220,74 @@ Blobs are never deleted by this tool. Use a lifecycle management rule on the `te
 
 ## Microsoft Dev Box runs
 
-[`scripts/Invoke-DevBoxRun.ps1`](scripts/Invoke-DevBoxRun.ps1) does the Visual Studio and headed Playwright work on an existing [Microsoft Dev Box](https://learn.microsoft.com/azure/dev-box/) instead of a VM, and nobody connects to the box:
+[`scripts/Invoke-DevBoxRun.ps1`](scripts/Invoke-DevBoxRun.ps1) does the Visual Studio and headed Playwright work on an existing [Microsoft Dev Box](https://learn.microsoft.com/azure/dev-box/) instead of a VM, and nobody connects to the box. `playwright.browser` selects one of two modes.
+
+**User-session runs** (`msedge`, the default):
 
 1. The host starts the box and prepares it through Dev Center customization tasks.
-2. GitHub Copilot CLI then runs on the box as you and follows a generated `HANDOFF.md`. It installs or updates the internal Visual Studio build and runs a headed Playwright smoke test.
+2. GitHub Copilot CLI then runs on the box as you and follows a generated `HANDOFF.md`. It installs or updates the internal Visual Studio build and runs a headed Playwright smoke test in Microsoft Edge.
 3. The host downloads the evidence and decides pass or fail from facts it collects itself.
+
+**System-only runs** (`chromium`):
+
+- Every step is a customization task that runs as SYSTEM. The box needs no signed-in session, and no Copilot CLI or GitHub token is used.
+- They can install pinned .NET SDKs and a Windows language with machine-wide localization. They then build the smoke project and run it in Playwright's bundled Chromium, headed or headless.
+- They never install Visual Studio.
+- No System-only run has been done on a box yet; see [Not yet verified on a box](#not-yet-verified-on-a-box).
 
 Each configuration selects one target with `target`. The VM path above is unchanged.
 
 ### Set up
 
-You need:
+Both modes need:
 
 - The Dev Box User role in the Dev Center project and an existing dev box of your own in it. You are a local administrator on your boxes.
 - Azure CLI signed in to the project's tenant, with the `devcenter` extension (`az extension add --name devcenter`) at a version that has `az devcenter dev customization-group`.
+- Only one run per box at a time, because runs share `C:\ProgramData\akadevmon` and the scheduled tasks.
+
+User-session runs also need:
+
 - A GitHub account with Copilot. Its token is taken from `COPILOT_GITHUB_TOKEN`, `GH_TOKEN` or `GITHUB_TOKEN`, or, if none of these is set, from `gh auth token`.
   - Accepted: OAuth tokens (`gho_`, `ghu_`) and fine-grained personal access tokens (`github_pat_`).
   - Refused: classic personal access tokens (`ghp_`), which Copilot CLI does not accept.
 - A signed-in user session on the box; it may be disconnected. Customization tasks run without anyone signed in, but the scheduled tasks that run as you need your session.
   - After the box restarts, and on a new box, connect once and disconnect without signing out.
   - Without a session, apply reports `NoUserSession` and exits with 2.
-- Only one run per box at a time, because runs share the token key and the scheduled tasks.
 
-Copy [`.agency/devbox.example.json`](.agency/devbox.example.json) to `.agency/devbox.json`. The contract is [`.agency/devbox.schema.json`](.agency/devbox.schema.json):
+Copy [`.agency/devbox.example.json`](.agency/devbox.example.json) (a user-session run) or [`.agency/devbox.system.example.json`](.agency/devbox.system.example.json) (a System-only run) to `.agency/devbox.json`. The contract is [`.agency/devbox.schema.json`](.agency/devbox.schema.json). The mode rules below are checked before the schema, so a wrong combination gets a clear message.
 
 - **`devCenter`:**
   - `endpoint` is the project's data-plane endpoint, as shown by `az devcenter dev project list`. It must belong to `tenantId`.
   - `project` is the project name.
 - **`devBox`:**
   - `name` is your box.
-  - With `createIfMissing` and `pool`, apply creates a missing box in that pool. A new box is billed and has no user session yet, so the run then stops and asks you to connect once.
-- **`copilotCli`:** pins the Copilot CLI release by version and by the SHA-256 of `copilot-win32-x64.zip` from the `github/copilot-cli` release. The box refuses any other download.
-- **`visualStudio`** is optional:
+  - With `createIfMissing` and `pool`, apply creates a missing box in that pool, which is billed. A new box has no user session yet, so a user-session run then stops and asks you to connect once.
+- **`copilotCli`:** required for user-session runs and refused for System-only runs.
+  - It pins the Copilot CLI release by version and by the SHA-256 of `copilot-win32-x64.zip` from the `github/copilot-cli` release.
+  - The box refuses any other download.
+- **`visualStudio`** is optional, and only for user-session runs:
   - `majorVersion` is 18, and `channel` is `int.main` or `IntPreview`.
   - `workloads` and `components` come from the allowlist in the schema.
   - `minimumVersion` is either a four-part version or `latest`. The host resolves `latest` to the channel's current build when it plans.
   - `maxAttempts` (1-5) limits how often the installer may run.
-- **`playwright.smokeUrl`:** the HTTPS page that the smoke test opens.
+  - It is refused with `chromium`. On a Dev Box, the Visual Studio Installer running as SYSTEM failed with 1603 and left the instance incomplete and not launchable.
+- **`playwright`:**
+  - `smokeUrl` is the HTTPS page that the smoke test opens.
+  - `browser` is `msedge` (the default) or `chromium`, and selects the mode. Edge exits with code 1002 when it runs as SYSTEM, so System-only runs use Playwright's bundled Chromium.
+  - `headless` is allowed only with `chromium`; the default is `false`. Edge runs are always headed.
+  - `nugetSources` lists 1-5 HTTPS package sources, without query strings or credentials. They are written to a generated `nuget.config` for the smoke project, which clears all other sources.
+    - The default is `https://packagefeedproxy.microsoft.io/nuget/v3/index.json`, because nuget.org failed with a TLS handshake error from a Dev Box.
+    - This applies to both modes.
+- **`dotnetSdks`** is optional and lists 1-3 .NET SDKs:
+  - Each entry has a `channel` such as `10.0`, and a `version`, which is either a pinned SDK version such as `10.0.404` or `latest`.
+  - The host takes the version and the installer's SHA-512 from the .NET release metadata on `builds.dotnet.microsoft.com`. An optional `sha512` must match it.
+  - A System task installs each missing SDK machine-wide, after checking the installer's SHA-512.
+  - `global.json` pins the first SDK for the smoke build and disables roll-forward.
+  - This applies to both modes.
+- **`windows`** is optional, and only for System-only runs, because it restarts the box:
+  - `displayLanguage` is required, for example `ja-JP`.
+  - `regionalFormat` and `systemLocale` default to the display language.
+  - `timeZone` is a Windows time zone ID such as `Tokyo Standard Time`. When it is omitted, the time zone is not changed.
 - **`timeouts`:**
   - `runMinutes` (15-480) limits the on-box run.
   - `taskMinutes` (5-60) limits each customization task.
@@ -263,17 +299,18 @@ Copy [`.agency/devbox.example.json`](.agency/devbox.example.json) to `.agency/de
 pwsh -NoProfile -File .\scripts\Invoke-DevBoxRun.ps1 -ConfigPath .\.agency\devbox.json -Plan
 ```
 
-Planning checks that Azure CLI is signed in to the configured tenant and that the box exists, and shows its power state. For `latest`, it follows the channel's public `aka.ms` redirect. It then reads the build version from the channel manifest with a vsdrop token, which it discards, as for [internal builds](#internal-visual-studio-builds) on a VM. Planning changes nothing.
+Planning checks that Azure CLI is signed in to the configured tenant and that the box exists, and shows its power state. For a Visual Studio `latest`, it follows the channel's public `aka.ms` redirect. It then reads the build version from the channel manifest with a vsdrop token, which it discards, as for [internal builds](#internal-visual-studio-builds) on a VM. For `dotnetSdks`, it reads the .NET release metadata to resolve `latest` and to find the SHA-512 of each installer. Planning changes nothing. It prints the mode, the browser, the NuGet sources, the SDKs and the Windows settings.
 
 The plan hash covers:
 
-- the tenant, endpoint, project and box;
-- the Copilot CLI version and SHA-256;
-- the resolved Visual Studio build, the smoke URL and the timeouts;
-- the SHA-256 of every box script and smoke project file, and of the generated handoff and prompt;
+- the mode, the tenant, endpoint, project and box;
+- the Copilot CLI version and SHA-256, in user-session runs;
+- the resolved Visual Studio build, the Playwright settings (smoke URL, browser, headless and NuGet sources) and the timeouts;
+- each resolved .NET SDK with its SHA-512, and the Windows settings. The generated `nuget.config` and `global.json` follow from these settings;
+- the SHA-256 of every box script and smoke project file, and, in user-session runs, of the generated handoff and prompt;
 - the steps.
 
-It never includes the GitHub token. A new build in the channel, or any changed file, needs a new approval. `-Offline` skips the Azure checks and refuses `latest`.
+It never includes the GitHub token. A new build in the channel, a new SDK for `latest`, or any changed file needs a new approval. `-Offline` skips the Azure and release metadata checks. It refuses a Visual Studio `latest`, and any SDK whose version and `sha512` are not both pinned.
 
 ```powershell
 pwsh -NoProfile -File .\scripts\Invoke-DevBoxRun.ps1 `
@@ -289,21 +326,31 @@ Apply prints a JSON result with these fields:
 - the evidence folder, zip and SHA-256;
 - every check.
 
-The exit code is 0 for `Passed`, 2 for `NoUserSession` and 1 for `Failed`. An infrastructure failure prints an error instead of a result. That error says whether the run was stopped and where its evidence and the host logs are.
+The exit code is 0 for `Passed`, 2 for `NoUserSession` and 1 for `Failed`. System-only runs need no session, so they never report `NoUserSession`. An infrastructure failure prints an error instead of a result. That error says whether the run was stopped and where its evidence and the host logs are.
 
-The evidence is extracted into `devbox-evidence\<run-id>\evidence`; change the location with `-EvidenceDirectory`. `verification.json` is written next to it. A run takes at least several minutes, plus Visual Studio installation time, and uses AI credits.
+The evidence is extracted into `devbox-evidence\<run-id>\evidence`; change the location with `-EvidenceDirectory`. `verification.json` and `host-facts.json` are written next to it. `host-facts.json` holds the SDK and Windows results that the host read from SYSTEM task output.
+
+How long a run takes:
+
+- A user-session run takes at least several minutes, plus Visual Studio installation time, and uses AI credits.
+- A System-only run uses no AI credits. In the spike, a language pack took about 15 minutes to install, and a restart took 3-4 minutes.
 
 ### What happens on the box
 
 Every box-side step is a Dev Center customization task (`~/powershell`, `runAs: System`). It runs as SYSTEM in session 0 under Windows PowerShell 5.1, even while you are disconnected. Each task's script is a hash-pinned file from [`scripts/devbox`](scripts/devbox), sent inline with its arguments.
+
+A user-session run has these steps:
 
 1. **Prepare** ([`Initialize-DevBox.ps1`](scripts/devbox/Initialize-DevBox.ps1)):
    - Creates `C:\ProgramData\akadevmon`, which Administrators own and users can only read, and finds the signed-in user.
    - Downloads the pinned Copilot CLI and checks its SHA-256.
    - Creates a fresh RSA-3072 key for this run and prints its public key. The private key is protected with DPAPI (machine scope), and only SYSTEM, Administrators and you can read it.
    - Registers the Visual Studio helper task.
+   - Then, when `dotnetSdks` is set, one task per SDK ([`Install-DevBoxDotnetSdk.ps1`](scripts/devbox/Install-DevBoxDotnetSdk.ps1)) installs it if `dotnet --list-sdks` does not list it yet:
+     - It downloads the installer from `builds.dotnet.microsoft.com` and checks the SHA-512 from the plan.
+     - It runs the installer with `/install /quiet /norestart`.
 2. **Stage** ([`Write-DevBoxFile.ps1`](scripts/devbox/Write-DevBoxFile.ps1)):
-   - Writes the launcher, the Visual Studio helper, `HANDOFF.md`, the prompt and the smoke project, and checks the SHA-256 of each.
+   - Writes the launcher, the Visual Studio helper, `HANDOFF.md`, the prompt and the smoke project with its generated `nuget.config` and, when SDKs are pinned, `global.json`. It checks the SHA-256 of each.
    - Helpers go to an admin-only `bin` folder. Run inputs go to `runs\<run-id>`.
 3. **Start** ([`Start-DevBoxRun.ps1`](scripts/devbox/Start-DevBoxRun.ps1)):
    - The host encrypts your GitHub token to the box's public key with RSA-OAEP. Only the ciphertext leaves the host.
@@ -326,25 +373,56 @@ Every box-side step is a Dev Center customization task (`~/powershell`, `runAs: 
    - Tasks return the zip as base64 in 1 MB chunks.
    - The host checks the zip's length and SHA-256 and refuses more than 40 MB. It then extracts the zip with the same entry checks as VM test runs.
 
-The Visual Studio helper is scheduled task `akadevmon-vs-elevated`. It runs as you at the highest run level, and your normal session may start it. It is the only elevation path, because nobody can answer UAC on an unattended box. It reads one JSON request from `C:\ProgramData\akadevmon\requests`, accepts only `install`, `update` or `modify`, and runs only the signed Visual Studio Installer. It is limited to the channel, edition, install path and components of the plan, and to `maxAttempts` runs.
+The Visual Studio helper is scheduled task `akadevmon-vs-elevated`. It runs as you at the highest run level, and your normal session may start it. It is the only elevation path, because nobody can answer UAC on an unattended box. It reads one JSON request from `C:\ProgramData\akadevmon\requests`, accepts only `install`, `update` or `modify`, and runs only the signed Visual Studio Installer. It is limited to the channel, edition, install path and components of the plan, and to `maxAttempts` runs. It refuses to run as SYSTEM.
+
+A System-only run has no Copilot CLI, token, handoff, helper or polling:
+
+1. **Windows**, when `windows` is set:
+   - [`Install-DevBoxLanguage.ps1`](scripts/devbox/Install-DevBoxLanguage.ps1) starts `Install-Language` in a detached SYSTEM scheduled task (`akadevmon-lang`), because it takes longer than a customization task should run.
+     - A task checks its state every minute, for up to 60 minutes.
+     - An interrupted install is started again, at most 3 times in all.
+   - [`Set-DevBoxLocale.ps1`](scripts/devbox/Set-DevBoxLocale.ps1) applies the machine settings:
+     - It sets the system locale, the preferred UI language and the time zone.
+     - It sets SYSTEM's formats, location and languages, and copies them to the welcome screen and to new user profiles. Profiles that already exist keep their own settings.
+   - The host restarts the box, and the same script reads the settings back.
+2. **Prepare** (`Initialize-DevBox.ps1 -Mode System`):
+   - Creates `C:\ProgramData\akadevmon` with the same permissions and prints `SYSTEM_OK`.
+   - It does not download Copilot CLI or register any task.
+   - The .NET SDKs are then installed as in a user-session run.
+3. **Stage** (`Write-DevBoxFile.ps1`): writes the smoke project with its generated `nuget.config` and `global.json`.
+4. **Smoke** ([`Invoke-DevBoxSmoke.ps1`](scripts/devbox/Invoke-DevBoxSmoke.ps1)): as SYSTEM, it does the following:
+   - Rechecks the staged files.
+   - Builds the smoke project.
+   - Runs Playwright's `install chromium`.
+   - Opens the URL in the bundled Chromium, headed in session 0 or headless, and saves a screenshot, a video and a trace.
+   - Records the SDK version and each exit code in `smoke.json`.
+5. **Complete** and **Fetch**, as in a user-session run.
+
+If a customization group stays `NotStarted`, apply queues a trivial nudge group after 3 minutes; a new group often releases a stuck one. Apply also queues a nudge right after it starts or creates the box.
+
+- A System-only run then restarts the box after 5 more minutes and nudges again, at most twice per run. A restart ends any session that is signed in to the box.
+- A user-session run never restarts the box, because it needs your session. It fails with instructions instead.
 
 ### Verification
 
 The host ignores the agent's own verdict in `result.json` and passes the run only when every check passes:
 
-| Check | Passes when |
-| --- | --- |
-| `facts` | `system/facts.json` was recorded for this run. |
-| `copilot-exit`, `copilot-task` | Copilot CLI and its scheduled task exited with 0. |
-| `finished-in-time` | The host did not have to stop the run. |
-| `visual-studio` | `vswhere` shows the configured channel, edition and path, complete and launchable, at the minimum version or later. |
-| `visual-studio-components` | `vswhere -requires` matches that instance. |
-| `visual-studio-manifest` | No installer log says "Unable to download the channel manifest". |
-| `playwright-png`, `playwright-webm`, `playwright-zip` | The screenshot, video and trace exist and have valid file signatures. |
-| `playwright-result` | The smoke test reports exit code 0 and a headed browser. |
-| `secret-scan` | No GitHub token, JWT or SAS signature pattern is found in any file, including inside the trace. |
+| Check | Runs in | Passes when |
+| --- | --- | --- |
+| `facts` | Both modes | `system/facts.json` was recorded for this run. |
+| `copilot-exit`, `copilot-task` | User-session runs | Copilot CLI and its scheduled task exited with 0. |
+| `finished-in-time` | User-session runs | The host did not have to stop the run. |
+| `smoke` | System-only runs | `system/smoke.json` is for this run, and the build, `install chromium` and the smoke test exited with 0. |
+| `visual-studio` | With `visualStudio` | `vswhere` shows the configured channel, edition and path, complete and launchable, at the minimum version or later. |
+| `visual-studio-components` | With `visualStudio` | `vswhere -requires` matches that instance. |
+| `visual-studio-manifest` | With `visualStudio` | No installer log says "Unable to download the channel manifest". |
+| `dotnet-sdk` | With `dotnetSdks` | The SYSTEM task reported every SDK installed. In System-only runs, the smoke build also used the SDK that `global.json` pins. |
+| `windows-locale` | With `windows` | After the restart, the system locale, the formats of SYSTEM, the welcome screen and new users, the time zone and the UI language match. The language may read as its neutral form, such as `ja` for `ja-JP`. |
+| `playwright-png`, `playwright-webm`, `playwright-zip` | Both modes | The screenshot, video and trace exist and have valid file signatures. |
+| `playwright-result` | Both modes | The smoke test reports exit code 0 with the planned browser, headed or headless as planned. |
+| `secret-scan` | Both modes | No GitHub token, JWT or SAS signature pattern is found in any file, including inside the trace. |
 
-The Visual Studio checks run only when `visualStudio` is configured. An exit code of 0 from `setup.exe` is not enough, because `setup.exe update` can exit with 0 from a cached manifest without updating anything.
+An exit code of 0 from `setup.exe` is not enough, because `setup.exe update` can exit with 0 from a cached manifest without updating anything. The `windows-locale` check cannot show what the first sign-in looks like.
 
 ### Security trade-offs
 
@@ -353,6 +431,9 @@ The Visual Studio checks run only when `visualStudio` is configured. An exit cod
   - You are a local administrator on the box, so the helper limits what the agent is asked to elevate. It does not stop a determined process from elevating some other way.
   - Run only on boxes you are prepared to reset.
 - **The evidence is partly produced by the agent.** The facts, `vswhere` output and installer-log scan come from SYSTEM tasks. The Playwright files are written by code that the agent runs, so the checks prove that they exist and are well formed, not how they were made.
+- **System-only runs run their code as SYSTEM.** No agent is involved, and no token or AI credits are used. However, the smoke project, its NuGet packages and Playwright's Chromium download from `cdn.playwright.dev` all run with full rights on the box.
+  - The packages come only from `nugetSources`, but their transitive versions are not locked.
+  - The Windows step changes machine-wide settings and restarts the box. Use only boxes that nobody else is using.
 - **Playwright traces record network requests.** The secret scan covers common token formats in ASCII, UTF-8 and UTF-16 text, one level into zip files. It cannot prove that the evidence holds no secrets. Review the evidence before sharing it.
 
 ### Not yet verified on a box
@@ -370,7 +451,18 @@ These are still open:
 - **The maximum length of a task command.** The host refuses commands over 7,500 characters; the limit Dev Center enforces is unknown.
 - **The `latest` build version.** It is read from the channel manifest's `info.buildVersion`, and only major version 18 is supported.
 - **Leftover customization groups.** Groups accumulate on the box; this tool does not delete them. Each status or fetch task adds roughly a minute.
-- **The smoke project's dependencies.** It pins Microsoft.Playwright, but its transitive packages are not locked, and it targets whichever .NET SDK the box has.
+- **The smoke project's dependencies.** It pins Microsoft.Playwright, but its transitive packages are not locked. Without `dotnetSdks`, it builds with whichever .NET SDK the box has.
+- **System-only runs.** No System-only run of this tool has been done on a box. The code is covered only by tests against a mocked Azure CLI. On `akadevmon-spike-02` in December 2026, separate spike scripts proved the pieces, each as a SYSTEM customization task:
+  - Bundled Chromium as SYSTEM: `install chromium` took 14 seconds, and headed and headless runs in session 0 saved a screenshot, a video and a trace. Edge exited with code 1002.
+  - .NET SDK 10.0.404 installed in 49 seconds, next to the image's SDK.
+  - The ja-JP language pack installed in 14.6 minutes in a detached task. The machine localization was applied, verified after a restart, and reverted.
+  - The NuGet feed proxy worked anonymously when nuget.org failed.
+
+  Still unproven:
+  - That the first sign-in shows the configured display language.
+  - What happens when the box restarts during the language install.
+  - The nudge and restart thresholds, which come from three boots.
+  - The customization task time limit.
 
 ## Run through Agency
 
@@ -384,7 +476,7 @@ Ask the agent to provision the VM described by `.agency/azure-dev-vm.json`. It w
 
 To run headed tests on a provisioned VM, ask the agent to run the tests described by `.agency/vm-test-run.json`. A test run is planned and approved separately: approving a provisioning plan never approves a test run.
 
-To use a Dev Box instead, ask the agent for a Dev Box run described by `.agency/devbox.json`. It is also planned and approved separately.
+To use a Dev Box instead, ask the agent for a Dev Box run described by `.agency/devbox.json`, which may be a user-session run or a System-only run. It is also planned and approved separately.
 
 The existing GitHub MCP server may remain enabled. It is not used for Azure provisioning, and no additional MCP server is required.
 
@@ -490,13 +582,14 @@ Evidence blobs stay in the container until a lifecycle management rule or a pers
 On a Dev Box, each run leaves the following behind:
 
 - `C:\ProgramData\akadevmon\runs\<run-id>` and `C:\ProgramData\akadevmon\verify\<run-id>\evidence.zip`, which an administrator on the box can delete;
-- its customization groups (`akadevmon-<run-id>-…`), which this tool does not delete.
+- its customization groups (`akadevmon-<run-id>-…`), including any nudge groups, which this tool does not delete;
+- the .NET SDKs it installed, and the language pack and machine-wide language settings of a `windows` step. This tool does not remove or revert them.
 
-The scheduled tasks `akadevmon-copilot` and `akadevmon-vs-elevated` are reused by later runs. If apply is interrupted after Copilot CLI started, the error says whether the run was stopped and where its evidence is.
+The scheduled tasks `akadevmon-copilot` and `akadevmon-vs-elevated` are reused by later user-session runs. The language task `akadevmon-lang` is removed once it reports its result. If apply is interrupted after Copilot CLI started, the error says whether the run was stopped and where its evidence is.
 
 ## Test
 
-Tests never contact Azure, Dev Center, GitHub, vsdrop or Azure DevOps. They exercise local validation and deterministic planning. Apply logic, including test runs, Dev Box runs and evidence download, runs against a mocked Azure CLI, vsdrop and Azure DevOps requests against a fake HTTP handler, and argument passing is checked with a stand-in process. On Windows, VM-side and box-side scripts are also parsed or run under Windows PowerShell 5.1, and box commands are round-tripped through `powershell.exe -EncodedCommand`. Pester 5 or later is required:
+Tests never contact Azure, Dev Center, GitHub, vsdrop, Azure DevOps or the .NET release metadata. They exercise local validation and deterministic planning. Apply logic, including test runs, Dev Box runs and evidence download, runs against a mocked Azure CLI, vsdrop and Azure DevOps requests against a fake HTTP handler, and argument passing is checked with a stand-in process. .NET release metadata requests are mocked. On Windows, VM-side and box-side scripts are also parsed or run under Windows PowerShell 5.1, and box commands are round-tripped through `powershell.exe -EncodedCommand`. Pester 5 or later is required:
 
 ```powershell
 pwsh -NoProfile -Command "Import-Module Pester -MinimumVersion 5.0; Invoke-Pester -Path .\tests -Output Detailed"

@@ -596,14 +596,25 @@ Describe 'Dev Box task logs' {
 Describe 'Dev Box customization groups' {
     BeforeAll {
         function Invoke-TestTaskGroup {
-            param([object[]] $Tasks = @([pscustomobject]@{ displayName = 'initialize'; command = 'Write-Output 1' }))
-            InModuleScope AzureDevVm -Parameters @{ Tasks = $Tasks; Private = $script:groupPrivate; HostDirectory = $script:groupHost } {
-                param($Tasks, $Private, $HostDirectory)
-                $context = New-DevBoxContext -Endpoint 'https://example.devcenter.azure.com/' -Project 'VSVendors' -DevBoxName 'akadevmon-spike-01' -TaskMinutes 5
+            param(
+                [object[]] $Tasks = @([pscustomobject]@{ displayName = 'initialize'; command = 'Write-Output 1' }),
+                [switch] $AllowRestart,
+                [switch] $NudgeAfterCreate
+            )
+            InModuleScope AzureDevVm -Parameters @{ Tasks = $Tasks; Private = $script:groupPrivate; HostDirectory = $script:groupHost; AllowRestart = [bool] $AllowRestart; Nudge = [bool] $NudgeAfterCreate } {
+                param($Tasks, $Private, $HostDirectory, $AllowRestart, $Nudge)
+                $context = New-DevBoxContext -Endpoint 'https://example.devcenter.azure.com/' -Project 'VSVendors' -DevBoxName 'akadevmon-spike-01' -TaskMinutes 5 -AllowRestart:$AllowRestart
                 $context.PrivateDirectory = $Private
                 $context.HostDirectory = $HostDirectory
+                $context.NudgeAfterCreate = $Nudge
                 Invoke-DevBoxTaskGroup -Context $context -Name 'akadevmon-test-1' -Tasks $Tasks
             }
+        }
+
+        function Add-TestGroupStatus {
+            param([string] $Status, [int] $Count = 1)
+            $json = New-TestGroupJson -Status $Status -TaskStatus $(if ($Status -in @('Succeeded', 'Failed')) { $Status } else { 'NotStarted' })
+            1..$Count | ForEach-Object { $script:showResponses.Enqueue($json) }
         }
 
         function New-TestGroupJson {
@@ -622,12 +633,26 @@ Describe 'Dev Box customization groups' {
         $script:showResponses = [System.Collections.Generic.Queue[string]]::new()
         $script:logResponses = [System.Collections.Generic.Queue[string]]::new()
         $script:capturedTasks = $null
+        $script:createdGroups = [System.Collections.Generic.List[string]]::new()
+        $script:groupTasks = @{}
+        $script:restarts = 0
         Mock -ModuleName AzureDevVm Wait-DevBoxInterval { }
         Mock -ModuleName AzureDevVm Invoke-AzCommand {
+            if ($Arguments[2] -ceq 'dev-box') {
+                switch ($Arguments[3]) {
+                    'restart' { $script:restarts++; return '' }
+                    'show' { return '{"name":"akadevmon-spike-01","provisioningState":"Succeeded","powerState":"Running"}' }
+                }
+            }
             switch ($Arguments[3]) {
                 'create' {
                     $file = $Arguments[[Array]::IndexOf($Arguments, '--tasks') + 1]
-                    $script:capturedTasks = Get-Content -LiteralPath $file.Substring(1) -Raw
+                    $name = $Arguments[[Array]::IndexOf($Arguments, '--name') + 1]
+                    $script:createdGroups.Add($name)
+                    $script:groupTasks[$name] = Get-Content -LiteralPath $file.Substring(1) -Raw
+                    if ($name -ceq 'akadevmon-test-1') {
+                        $script:capturedTasks = $script:groupTasks[$name]
+                    }
                     return ''
                 }
                 'show' { return $script:showResponses.Dequeue() }
@@ -728,6 +753,78 @@ Describe 'Dev Box customization groups' {
         { Invoke-TestTaskGroup -Tasks @([pscustomobject]@{ displayName = 'Bad Name'; command = 'x' }) } | Should -Throw '*not a valid task name*'
         Should -Invoke -ModuleName AzureDevVm Invoke-AzCommand -Times 0 -Exactly
     }
+
+    It 'nudges a group that stays NotStarted without creating it again' {
+        Add-TestGroupStatus -Status 'NotStarted' -Count 12
+        Add-TestGroupStatus -Status 'Succeeded'
+        $script:logResponses.Enqueue((New-TestTaskLog -Lines @('ready')))
+
+        (Invoke-TestTaskGroup)['initialize'] | Should -Be @('ready')
+        $script:createdGroups | Should -Be @('akadevmon-test-1', 'akadevmon-test-1-n1')
+        $nudge = @($script:groupTasks['akadevmon-test-1-n1'] | ConvertFrom-Json)
+        $nudge.Count | Should -Be 1
+        $nudge[0].runAs | Should -BeExactly 'System'
+        $nudge[0].parameters.command | Should -BeExactly "Write-Output 'AKADEVMON_NUDGE'"
+        $script:restarts | Should -Be 0
+        Get-Content -LiteralPath (Join-Path $script:groupHost 'escalations.log') -Raw | Should -Match 'not started after 3 minutes; queued akadevmon-test-1-n1'
+        @(Get-ChildItem -LiteralPath $script:groupPrivate -Force).Count | Should -Be 0
+    }
+
+    It 'restarts a System-only box and nudges again when a nudge does not help' {
+        Add-TestGroupStatus -Status 'NotStarted' -Count 32
+        Add-TestGroupStatus -Status 'Running'
+        Add-TestGroupStatus -Status 'Succeeded'
+        $script:logResponses.Enqueue((New-TestTaskLog -Lines @('ready')))
+
+        (Invoke-TestTaskGroup -AllowRestart)['initialize'] | Should -Be @('ready')
+        $script:restarts | Should -Be 1
+        $script:createdGroups | Should -Be @('akadevmon-test-1', 'akadevmon-test-1-n1', 'akadevmon-test-1-n2')
+        $log = Get-Content -LiteralPath (Join-Path $script:groupHost 'escalations.log') -Raw
+        $log | Should -Match 'restarting Dev Box akadevmon-spike-01 \(restart 1 of 2\)'
+        $log | Should -Match 'restarted; queued akadevmon-test-1-n2'
+    }
+
+    It 'gives up after two restarts' {
+        Add-TestGroupStatus -Status 'NotStarted' -Count 72
+        { Invoke-TestTaskGroup -AllowRestart } | Should -Throw '*not started after 18 minutes, even after 3 nudges and 2 restarts*'
+        $script:restarts | Should -Be 2
+        $script:createdGroups | Should -Be @('akadevmon-test-1', 'akadevmon-test-1-n1', 'akadevmon-test-1-n2', 'akadevmon-test-1-n3')
+    }
+
+    It 'never restarts a box whose run needs the user session' {
+        Add-TestGroupStatus -Status 'NotStarted' -Count 32
+        { Invoke-TestTaskGroup } | Should -Throw "*Restart Dev Box 'akadevmon-spike-01', connect to it once*"
+        $script:restarts | Should -Be 0
+        $script:createdGroups | Should -Be @('akadevmon-test-1', 'akadevmon-test-1-n1')
+    }
+
+    It 'nudges right after the box boots' {
+        Add-TestGroupStatus -Status 'Succeeded'
+        $script:logResponses.Enqueue((New-TestTaskLog -Lines @('ready')))
+
+        $null = Invoke-TestTaskGroup -NudgeAfterCreate
+        $script:createdGroups | Should -Be @('akadevmon-test-1', 'akadevmon-test-1-n1')
+        Get-Content -LiteralPath (Join-Path $script:groupHost 'escalations.log') -Raw | Should -Match 'just booted; queued akadevmon-test-1-n1'
+    }
+
+    It 'only counts running time against the task budget' {
+        Add-TestGroupStatus -Status 'NotStarted' -Count 11
+        Add-TestGroupStatus -Status 'Running' -Count 79
+        Add-TestGroupStatus -Status 'Succeeded'
+        $script:logResponses.Enqueue((New-TestTaskLog -Lines @('ready')))
+        (Invoke-TestTaskGroup)['initialize'] | Should -Be @('ready')
+
+        $script:showResponses.Clear()
+        Add-TestGroupStatus -Status 'Running' -Count 80
+        { Invoke-TestTaskGroup } | Should -Throw '*did not finish within 20 minutes*'
+    }
+
+    It 'shortens nudge names that would be too long' {
+        $name = InModuleScope AzureDevVm { Get-DevBoxNudgeName -Name ('akadevmon-' + ('a' * 53)) -Index 2 }
+        $name | Should -Match '^akadevmon-n2-[0-9a-f]{16}$'
+        InModuleScope AzureDevVm { Get-DevBoxNudgeName -Name 'akadevmon-20261206-120000-abcd-status-12' -Index 1 } |
+            Should -BeExactly 'akadevmon-20261206-120000-abcd-status-12-n1'
+    }
 }
 
 Describe 'Dev Box state' {
@@ -796,6 +893,37 @@ Describe 'Dev Box state' {
     It 'refuses a box that failed to provision' {
         $script:boxStates.Enqueue((New-TestBoxJson -Provisioning 'Failed'))
         { Invoke-TestStart } | Should -Throw '*not ready*'
+    }
+
+    It 'asks for a nudge only after the box was started or created' {
+        $script:boxStates.Enqueue((New-TestBoxJson -Power 'Stopped'))
+        $script:boxStates.Enqueue((New-TestBoxJson))
+        $script:boxStates.Enqueue((New-TestBoxJson))
+        $flags = InModuleScope AzureDevVm {
+            $plan = [pscustomobject]@{ devBox = [pscustomobject]@{ createIfMissing = $false; pool = $null } }
+            foreach ($attempt in 1..2) {
+                $context = New-DevBoxContext -Endpoint 'https://example.devcenter.azure.com/' -Project 'VSVendors' -DevBoxName 'akadevmon-spike-01' -TaskMinutes 5
+                $null = Start-DevBoxIfNeeded -Context $context -Plan $plan
+                $context.NudgeAfterCreate
+            }
+        }
+        $flags | Should -Be @($true, $false)
+    }
+
+    It 'restarts a box and checks that it is running again' {
+        $script:boxStates.Enqueue((New-TestBoxJson))
+        $script:boxStates.Enqueue((New-TestBoxJson -Power 'Stopped'))
+        $results = InModuleScope AzureDevVm {
+            $context = New-DevBoxContext -Endpoint 'https://example.devcenter.azure.com/' -Project 'VSVendors' -DevBoxName 'akadevmon-spike-01' -TaskMinutes 5 -AllowRestart
+            Restart-DevBox -Context $context
+            $context.NudgeAfterCreate
+            try { Restart-DevBox -Context $context; 'no error' } catch { $_.Exception.Message }
+        }
+        $results[0] | Should -BeTrue
+        $results[1] | Should -BeLike '*did not come back after the restart*'
+        Should -Invoke -ModuleName AzureDevVm Invoke-AzCommand -Times 2 -Exactly -ParameterFilter {
+            $Arguments[3] -ceq 'restart' -and ($Arguments -join ' ') -like '*--name akadevmon-spike-01 --user-id me --output none*'
+        }
     }
 }
 

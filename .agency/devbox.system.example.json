@@ -1,0 +1,40 @@
+{
+  "$schema": "./devbox.schema.json",
+  "schemaVersion": 1,
+  "target": "devbox",
+  "tenantId": "72f988bf-86f1-41af-91ab-2d7cd011db47",
+  "devCenter": {
+    "endpoint": "https://72f988bf-86f1-41af-91ab-2d7cd011db47-devcenter-tfotz75rskxty-dc.westus3.devcenter.azure.com/",
+    "project": "VSVendors"
+  },
+  "devBox": {
+    "name": "akadevmon-spike-02",
+    "createIfMissing": false
+  },
+  "playwright": {
+    "smokeUrl": "https://playwright.dev",
+    "browser": "chromium",
+    "headless": false,
+    "nugetSources": [
+      "https://packagefeedproxy.microsoft.io/nuget/v3/index.json"
+    ]
+  },
+  "dotnetSdks": [
+    {
+      "channel": "10.0",
+      "version": "10.0.404",
+      "sha512": "c86b0aeb8c5ce0cd6dd290fb2b10bb112302d849d05cbcbcbc0ed4e5a15f66d1376e05bc77910bf66580d6a779390ec863e2bd6e51e7e21880d587b8b30c7b08"
+    }
+  ],
+  "windows": {
+    "displayLanguage": "ja-JP",
+    "regionalFormat": "ja-JP",
+    "systemLocale": "ja-JP",
+    "timeZone": "Tokyo Standard Time"
+  },
+  "timeouts": {
+    "runMinutes": 120,
+    "taskMinutes": 20,
+    "pollSeconds": 60
+  }
+}

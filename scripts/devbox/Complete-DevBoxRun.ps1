@@ -140,7 +140,7 @@ if ($VsChannel -cne 'none') {
         }
     }
 }
-Get-ChildItem -LiteralPath $verify -File | Where-Object { $_.Name -like 'vs-*.json' -or $_.Name -eq 'run-info.json' } |
+Get-ChildItem -LiteralPath $verify -File | Where-Object { $_.Name -like 'vs-*.json' -or $_.Name -eq 'run-info.json' -or $_.Name -eq 'smoke.json' } |
     ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination $system -Force }
 $facts.completedUtc = (Get-Date).ToUniversalTime().ToString('o')
 [IO.File]::WriteAllText("$system\facts.json", ([pscustomobject] $facts | ConvertTo-Json -Depth 4))
@@ -148,7 +148,7 @@ $facts.completedUtc = (Get-Date).ToUniversalTime().ToString('o')
 
 # Zip system\ and run\ in a fixed order, without build output or token files.
 Add-Type -AssemblyName System.IO.Compression
-$excludedFolders = @('bin', 'obj', 'tools', '.store', 'node_modules')
+$excludedFolders = @('bin', 'obj', 'tools', 'tmp', '.store', 'node_modules')
 $entries = New-Object Collections.Generic.List[object]
 foreach ($root in @(@{ Prefix = 'system'; Path = $system }, @{ Prefix = 'run'; Path = $run })) {
     if (-not (Test-Path -LiteralPath $root.Path)) { continue }

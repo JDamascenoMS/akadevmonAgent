@@ -2332,22 +2332,38 @@ $script:DevBoxMaxScanBytes = 64MB
 $script:DevBoxRunIdPattern = '^\d{8}-\d{6}-[0-9a-f]{4}$'
 $script:DevBoxGroupPollSeconds = 15
 $script:DevBoxLogAttempts = 18
+# A customization group that stays NotStarted is nudged after 3 minutes, then the box is
+# restarted (System-only runs) after 5 more minutes, at most twice per run.
+$script:DevBoxNudgeAfterSeconds = 180
+$script:DevBoxRestartAfterSeconds = 300
+$script:DevBoxMaxRestarts = 2
+# Install-Language took 14.6 minutes as SYSTEM in the spike.
+$script:DevBoxLanguageMinutes = 60
+$script:DevBoxLanguagePollSeconds = 60
+$script:DevBoxLanguageMaxStarts = 3
+# nuget.org failed with a TLS HandshakeFailure from Dev Box on 2026-12-06; this proxy worked anonymously.
+$script:DevBoxDefaultNugetSource = 'https://packagefeedproxy.microsoft.io/nuget/v3/index.json'
+$script:DevBoxDotnetReleasesIndex = 'https://builds.dotnet.microsoft.com/dotnet/release-metadata/releases-index.json'
 $script:DevBoxSystemScripts = [ordered]@{
     Initialize = 'scripts/devbox/Initialize-DevBox.ps1'
     Write      = 'scripts/devbox/Write-DevBoxFile.ps1'
     Start      = 'scripts/devbox/Start-DevBoxRun.ps1'
     Status     = 'scripts/devbox/Get-DevBoxRunStatus.ps1'
+    Smoke      = 'scripts/devbox/Invoke-DevBoxSmoke.ps1'
     Complete   = 'scripts/devbox/Complete-DevBoxRun.ps1'
     Read       = 'scripts/devbox/Read-DevBoxEvidence.ps1'
+    Sdk        = 'scripts/devbox/Install-DevBoxDotnetSdk.ps1'
+    Language   = 'scripts/devbox/Install-DevBoxLanguage.ps1'
+    Locale     = 'scripts/devbox/Set-DevBoxLocale.ps1'
 }
 $script:DevBoxBinFiles = [ordered]@{
     'Invoke-VsElevated.ps1' = 'scripts/devbox/Invoke-VsElevated.ps1'
     'Invoke-CopilotRun.ps1' = 'scripts/devbox/Invoke-CopilotRun.ps1'
 }
 $script:DevBoxHandoffTemplate = 'scripts/devbox/HANDOFF.template.md'
+# smoke/nuget.config and global.json are generated from the plan.
 $script:DevBoxSmokeFiles = [ordered]@{
     'smoke/AkadevmonSmoke.csproj' = 'scripts/devbox/smoke/AkadevmonSmoke.csproj'
-    'smoke/nuget.config'          = 'scripts/devbox/smoke/nuget.config'
     'smoke/Program.cs'            = 'scripts/devbox/smoke/Program.cs'
 }
 # Must match the channel map in scripts/devbox/Invoke-VsElevated.ps1.
@@ -2369,6 +2385,32 @@ $script:DevBoxPlaywrightFiles = [ordered]@{
     'pw-trace.zip'  = '504B0304'
 }
 
+function Assert-DevBoxModeRule {
+    param([Parameter(Mandatory)][pscustomobject] $Config)
+
+    $playwright = Get-PropertyValue $Config 'playwright'
+    $browser = Get-DevBoxSetting $playwright 'browser' 'msedge'
+    if ($browser -eq 'chromium') {
+        if (Get-PropertyValue $Config 'visualStudio') {
+            throw 'visualStudio is not allowed with playwright.browser chromium: the Visual Studio Installer must never run as SYSTEM on Dev Box (it fails with 1603 and leaves the instance incomplete). Use browser msedge, which installs in the signed-in user''s session.'
+        }
+        if (Get-PropertyValue $Config 'copilotCli') {
+            throw 'copilotCli is not used with playwright.browser chromium (System-only run). Remove it.'
+        }
+    }
+    else {
+        if (-not (Get-PropertyValue $Config 'copilotCli')) {
+            throw 'copilotCli is required with playwright.browser msedge (user-session run).'
+        }
+        if (Get-PropertyValue $Config 'windows') {
+            throw 'windows is only allowed with playwright.browser chromium: the step restarts the box, which ends the user session that msedge runs need.'
+        }
+        if ((Get-PropertyValue $playwright 'headless') -eq $true) {
+            throw 'playwright.headless is only allowed with browser chromium; msedge runs are always headed.'
+        }
+    }
+}
+
 function Assert-DevBoxConfig {
     [CmdletBinding()]
     param([Parameter(Mandatory)][string] $ConfigPath)
@@ -2376,6 +2418,19 @@ function Assert-DevBoxConfig {
     $resolvedConfigPath = (Resolve-Path -LiteralPath $ConfigPath).Path
     $schemaPath = Join-Path $script:BundleRoot '.agency\devbox.schema.json'
     $raw = Get-Content -LiteralPath $resolvedConfigPath -Raw
+
+    # Explicit mode rules (the schema enforces the same) run first, so a wrong mix gets a
+    # clear message instead of the schema's conditional error.
+    $early = $null
+    try {
+        $early = $raw | ConvertFrom-Json -Depth 20 -ErrorAction Stop
+    }
+    catch {
+        $early = $null
+    }
+    if ($early -is [pscustomobject]) {
+        Assert-DevBoxModeRule -Config $early
+    }
 
     try {
         $isValid = Test-Json -Json $raw -SchemaFile $schemaPath -ErrorAction Stop
@@ -2388,6 +2443,19 @@ function Assert-DevBoxConfig {
     }
 
     $config = $raw | ConvertFrom-Json -Depth 20
+    $sdkChannels = @(@(Get-PropertyValue $config 'dotnetSdks') | Where-Object { $_ } | ForEach-Object { $_.channel })
+    if (@($sdkChannels | Select-Object -Unique).Count -ne $sdkChannels.Count) {
+        throw 'dotnetSdks must not list the same channel twice.'
+    }
+    foreach ($sdk in @(Get-PropertyValue $config 'dotnetSdks')) {
+        if (-not $sdk) { continue }
+        if ($sdk.version -ne 'latest' -and -not $sdk.version.StartsWith("$($sdk.channel).", [StringComparison]::Ordinal)) {
+            throw "dotnetSdks: version '$($sdk.version)' is not in channel '$($sdk.channel)'."
+        }
+        if ($sdk.version -eq 'latest' -and (Get-PropertyValue $sdk 'sha512')) {
+            throw 'dotnetSdks: sha512 can only be given with a pinned version.'
+        }
+    }
     $tenant = ([string] $config.tenantId).ToLowerInvariant()
     if (-not ([string] $config.devCenter.endpoint).StartsWith("https://$tenant-", [StringComparison]::Ordinal)) {
         throw "devCenter.endpoint must be a Dev Center endpoint in tenant '$($config.tenantId)' (https://$tenant-...)."
@@ -2411,6 +2479,171 @@ function Get-DevBoxSetting {
         return $Default
     }
     return $value
+}
+
+function Get-DevBoxMode {
+    param([Parameter(Mandatory)] $Config)
+
+    # user: Copilot CLI runs the handoff in the signed-in user's session (Edge, VS).
+    # system: SYSTEM-only tasks with Playwright's bundled Chromium; no user session needed.
+    if ((Get-DevBoxSetting (Get-PropertyValue $Config 'playwright') 'browser' 'msedge') -eq 'chromium') {
+        return 'system'
+    }
+    return 'user'
+}
+
+function Get-DevBoxPlaywrightSetting {
+    param([Parameter(Mandatory)] $Config)
+
+    $playwright = Get-PropertyValue $Config 'playwright'
+    return [ordered]@{
+        smokeUrl     = [string] (Get-DevBoxSetting $playwright 'smokeUrl' 'https://playwright.dev')
+        browser      = [string] (Get-DevBoxSetting $playwright 'browser' 'msedge')
+        headless     = [bool] (Get-DevBoxSetting $playwright 'headless' $false)
+        nugetSources = @(Get-DevBoxSetting $playwright 'nugetSources' @($script:DevBoxDefaultNugetSource) | ForEach-Object { [string] $_ })
+    }
+}
+
+function Get-DevBoxWindowsSetting {
+    param([Parameter(Mandatory)] $Config)
+
+    $windows = Get-PropertyValue $Config 'windows'
+    if (-not $windows) {
+        return $null
+    }
+    $display = [string] $windows.displayLanguage
+    return [ordered]@{
+        displayLanguage = $display
+        regionalFormat  = [string] (Get-DevBoxSetting $windows 'regionalFormat' $display)
+        systemLocale    = [string] (Get-DevBoxSetting $windows 'systemLocale' $display)
+        timeZone        = [string] (Get-DevBoxSetting $windows 'timeZone' '')
+    }
+}
+
+function Get-DevBoxScriptKey {
+    param(
+        [Parameter(Mandatory)][ValidateSet('user', 'system')][string] $Mode,
+        [bool] $Sdk,
+        [bool] $Windows
+    )
+
+    $keys = if ($Mode -ceq 'system') { @('Initialize', 'Write', 'Smoke', 'Complete', 'Read') } else { @('Initialize', 'Write', 'Start', 'Status', 'Complete', 'Read') }
+    if ($Sdk) {
+        $keys += 'Sdk'
+    }
+    if ($Windows) {
+        $keys += @('Language', 'Locale')
+    }
+    return @($script:DevBoxSystemScripts.Keys | Where-Object { $keys -ccontains $_ })
+}
+
+function Get-DevBoxPlanSdk {
+    param([Parameter(Mandatory)][pscustomobject] $Plan)
+
+    return @(@(Get-PropertyValue $Plan 'dotnetSdks') | Where-Object { $_ })
+}
+
+function Resolve-DevBoxDotnetSdk {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][pscustomobject] $Config,
+        [switch] $Offline
+    )
+
+    $resolved = [System.Collections.Generic.List[object]]::new()
+    $index = $null
+    foreach ($sdk in @(Get-PropertyValue $Config 'dotnetSdks')) {
+        if (-not $sdk) {
+            continue
+        }
+        $channel = [string] $sdk.channel
+        $requested = [string] $sdk.version
+        $pinnedSha = ([string] (Get-DevBoxSetting $sdk 'sha512' '')).ToLowerInvariant()
+        if ($Offline) {
+            if ($requested -ceq 'latest' -or -not $pinnedSha) {
+                throw "dotnetSdks: .NET SDK $channel '$requested' can only be resolved online. To plan offline, pin version and sha512."
+            }
+            $resolved.Add([pscustomobject][ordered]@{ channel = $channel; requested = $requested; version = $requested; sha512 = $pinnedSha })
+            continue
+        }
+        if ($null -eq $index) {
+            $index = Invoke-RestMethod -Uri $script:DevBoxDotnetReleasesIndex -ErrorAction Stop
+        }
+        $entries = @(@($index.'releases-index') | Where-Object { [string] (Get-PropertyValue $_ 'channel-version') -ceq $channel })
+        if ($entries.Count -ne 1) {
+            throw "The .NET release metadata has no channel $channel."
+        }
+        $releasesUri = [string] (Get-PropertyValue $entries[0] 'releases.json')
+        if ($releasesUri -cne "https://builds.dotnet.microsoft.com/dotnet/release-metadata/$channel/releases.json") {
+            throw "The .NET release metadata points channel $channel to an unexpected location: $releasesUri"
+        }
+        $releases = Invoke-RestMethod -Uri $releasesUri -ErrorAction Stop
+        $version = if ($requested -ceq 'latest') { [string] (Get-PropertyValue $releases 'latest-sdk') } else { $requested }
+        if ($version -cnotmatch '^\d{1,2}\.\d\.\d{3}$' -or -not $version.StartsWith("$channel.", [StringComparison]::Ordinal)) {
+            throw "The .NET release metadata reports SDK '$version' for channel $channel."
+        }
+        $installer = $null
+        foreach ($release in @(Get-PropertyValue $releases 'releases')) {
+            $candidates = @(@(Get-PropertyValue $release 'sdks') + @(Get-PropertyValue $release 'sdk') | Where-Object { $_ })
+            foreach ($candidate in $candidates) {
+                if ([string] (Get-PropertyValue $candidate 'version') -cne $version) {
+                    continue
+                }
+                $installer = @(@(Get-PropertyValue $candidate 'files') | Where-Object { [string] (Get-PropertyValue $_ 'name') -ceq 'dotnet-sdk-win-x64.exe' }) |
+                    Select-Object -First 1
+                if ($installer) {
+                    break
+                }
+            }
+            if ($installer) {
+                break
+            }
+        }
+        if (-not $installer) {
+            throw "The .NET release metadata has no Windows x64 installer for SDK $version."
+        }
+        # The box rebuilds the download URL from the version; the hash is what is pinned.
+        if (-not ([string] (Get-PropertyValue $installer 'url')).EndsWith("/dotnet-sdk-$version-win-x64.exe", [StringComparison]::Ordinal)) {
+            throw "The .NET release metadata lists an unexpected installer for SDK $version."
+        }
+        $hash = ([string] (Get-PropertyValue $installer 'hash')).ToLowerInvariant()
+        if ($hash -cnotmatch '^[0-9a-f]{128}$') {
+            throw "The .NET release metadata has no SHA-512 for SDK $version."
+        }
+        if ($pinnedSha -and $pinnedSha -cne $hash) {
+            throw "dotnetSdks: the sha512 for .NET SDK $version does not match the release metadata."
+        }
+        $resolved.Add([pscustomobject][ordered]@{ channel = $channel; requested = $requested; version = $version; sha512 = $hash })
+    }
+    return , $resolved.ToArray()
+}
+
+function Format-DevBoxNugetConfig {
+    param([Parameter(Mandatory)][string[]] $Sources)
+
+    $lines = [System.Collections.Generic.List[string]]::new()
+    $lines.Add('<?xml version="1.0" encoding="utf-8"?>')
+    $lines.Add('<configuration>')
+    $lines.Add('  <packageSources>')
+    $lines.Add('    <clear />')
+    for ($index = 0; $index -lt $Sources.Count; $index++) {
+        if ($Sources[$index] -cnotmatch '^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~%/+-]*)?$') {
+            throw "'$($Sources[$index])' is not an allowed NuGet source."
+        }
+        $lines.Add("    <add key=""source$($index + 1)"" value=""$([System.Security.SecurityElement]::Escape($Sources[$index]))"" />")
+    }
+    $lines.Add('  </packageSources>')
+    $lines.Add('</configuration>')
+    return ($lines -join "`n") + "`n"
+}
+
+function Format-DevBoxGlobalJson {
+    param([Parameter(Mandatory)][string] $Version)
+
+    if ($Version -cnotmatch '^\d{1,2}\.\d\.\d{3}$') {
+        throw "'$Version' is not a .NET SDK version."
+    }
+    return "{`n  ""sdk"": {`n    ""version"": ""$Version"",`n    ""rollForward"": ""disable""`n  }`n}`n"
 }
 
 function Get-DevBoxSha256 {
@@ -2609,17 +2842,89 @@ function New-DevBoxContext {
         [Parameter(Mandatory)][string] $Endpoint,
         [Parameter(Mandatory)][string] $Project,
         [Parameter(Mandatory)][string] $DevBoxName,
-        [Parameter(Mandatory)][int] $TaskMinutes
+        [Parameter(Mandatory)][int] $TaskMinutes,
+        # Restarting ends the user session, so only System-only runs may do it.
+        [switch] $AllowRestart
     )
 
     [pscustomobject]@{
-        Endpoint         = $Endpoint
-        Project          = $Project
-        DevBoxName       = $DevBoxName
-        TaskMinutes      = $TaskMinutes
-        HostDirectory    = $null
-        PrivateDirectory = $null
+        Endpoint           = $Endpoint
+        Project            = $Project
+        DevBoxName         = $DevBoxName
+        TaskMinutes        = $TaskMinutes
+        HostDirectory      = $null
+        PrivateDirectory   = $null
+        AllowRestart       = [bool] $AllowRestart
+        NudgeAfterCreate   = $false
+        EscalationRestarts = 0
     }
+}
+
+function Write-DevBoxEscalation {
+    param(
+        [Parameter(Mandatory)][pscustomobject] $Context,
+        [Parameter(Mandatory)][string] $Message
+    )
+
+    Write-Information $Message
+    if ($Context.HostDirectory) {
+        $line = "$([DateTime]::UtcNow.ToString('o', [System.Globalization.CultureInfo]::InvariantCulture)) $Message`n"
+        [System.IO.File]::AppendAllText((Join-Path $Context.HostDirectory 'escalations.log'), $line, (New-Object System.Text.UTF8Encoding($false)))
+    }
+}
+
+function Restart-DevBox {
+    param([Parameter(Mandatory)][pscustomobject] $Context)
+
+    $null = Invoke-AzCommand -Arguments (@('devcenter', 'dev', 'dev-box', 'restart') + (Get-DevBoxArgument -Context $Context) +
+        @('--output', 'none', '--only-show-errors'))
+    $box = Get-DevBoxState -Context $Context
+    $power = [string] (Get-PropertyValue $box 'powerState')
+    if ($power -cne 'Running') {
+        throw "Dev Box '$($Context.DevBoxName)' did not come back after the restart (power state '$power')."
+    }
+    # After every boot the first customization group waits until a second one is queued.
+    $Context.NudgeAfterCreate = $true
+}
+
+function Get-DevBoxNudgeName {
+    param(
+        [Parameter(Mandatory)][string] $Name,
+        [Parameter(Mandatory)][int] $Index
+    )
+
+    $nudge = "$Name-n$Index"
+    if ($nudge.Length -le 63) {
+        return $nudge
+    }
+    $digest = (Get-DevBoxSha256 -Bytes (ConvertTo-DevBoxBytes -Text $Name)).Substring(0, 16)
+    return "akadevmon-n$Index-$digest"
+}
+
+function New-DevBoxNudgeGroup {
+    param(
+        [Parameter(Mandatory)][pscustomobject] $Context,
+        [Parameter(Mandatory)][string] $Name,
+        [Parameter(Mandatory)][int] $Index
+    )
+
+    # A trivial group that is created and never waited on; queuing it releases a stuck group.
+    $nudgeName = Get-DevBoxNudgeName -Name $Name -Index $Index
+    $taskList = @([ordered]@{
+            name        = '~/powershell'
+            displayName = 'nudge'
+            runAs       = 'System'
+            parameters  = [ordered]@{ command = "Write-Output 'AKADEVMON_NUDGE'" }
+        })
+    $tasksFile = Write-PrivateFile -Directory $Context.PrivateDirectory -Name "$nudgeName.json" -Content (ConvertTo-Json -InputObject $taskList -Depth 5)
+    try {
+        $null = Invoke-AzCommand -Arguments (@('devcenter', 'dev', 'customization-group', 'create') + (Get-DevBoxArgument -Context $Context -CustomizationGroup) +
+            @('--name', $nudgeName, '--tasks', "@$tasksFile", '--output', 'none', '--only-show-errors'))
+    }
+    finally {
+        Remove-Item -LiteralPath $tasksFile -Force -ErrorAction SilentlyContinue
+    }
+    return $nudgeName
 }
 
 function Get-DevBoxArgument {
@@ -2664,11 +2969,26 @@ function Invoke-DevBoxTaskGroup {
         Remove-Item -LiteralPath $tasksFile -Force -ErrorAction SilentlyContinue
     }
 
-    $limit = [int] [Math]::Ceiling(($Context.TaskMinutes * 60 + 900) / $script:DevBoxGroupPollSeconds)
+    $nudges = 0
+    if ($Context.NudgeAfterCreate) {
+        $Context.NudgeAfterCreate = $false
+        $nudges++
+        $nudgeName = New-DevBoxNudgeGroup -Context $Context -Name $Name -Index $nudges
+        Write-DevBoxEscalation -Context $Context -Message "The box has just booted; queued $nudgeName so that '$Name' starts."
+    }
+
+    # Time spent waiting to start does not use up the running budget. A group that stays
+    # NotStarted is nudged, then (System-only runs) released by restarting the box.
+    $poll = $script:DevBoxGroupPollSeconds
+    $runningLimit = $Context.TaskMinutes * 60 + 900
+    $runningSeconds = 0
+    $stuckSeconds = 0
+    $stuckTotal = 0
+    $level = 0
     $status = ''
     $group = $null
-    for ($attempt = 1; $attempt -le $limit; $attempt++) {
-        Wait-DevBoxInterval -Seconds $script:DevBoxGroupPollSeconds
+    while ($runningSeconds -lt $runningLimit) {
+        Wait-DevBoxInterval -Seconds $poll
         $group = Invoke-AzCommand -Arguments (@('devcenter', 'dev', 'customization-group', 'show') + $groupArguments +
             @('--name', $Name, '--output', 'json', '--only-show-errors')) | ConvertFrom-Json -Depth 20
         $status = [string] (Get-PropertyValue $group 'status')
@@ -2678,6 +2998,45 @@ function Invoke-DevBoxTaskGroup {
         if ($status -like 'WaitingFor*') {
             throw "Customization group '$Name' is $status. Connect to Dev Box '$($Context.DevBoxName)' once, disconnect without signing out, then run apply again."
         }
+        if ($status -cne 'NotStarted') {
+            $runningSeconds += $poll
+            continue
+        }
+        $stuckSeconds += $poll
+        $stuckTotal += $poll
+        $minutes = [Math]::Round($stuckTotal / 60, 1)
+        if ($level -eq 0) {
+            if ($stuckSeconds -ge $script:DevBoxNudgeAfterSeconds) {
+                $nudges++
+                $nudgeName = New-DevBoxNudgeGroup -Context $Context -Name $Name -Index $nudges
+                Write-DevBoxEscalation -Context $Context -Message "Customization group '$Name' has not started after $minutes minutes; queued $nudgeName."
+                $level = 1
+                $stuckSeconds = 0
+            }
+            continue
+        }
+        if ($stuckSeconds -lt $script:DevBoxRestartAfterSeconds) {
+            continue
+        }
+        $nudgeText = if ($nudges -eq 1) { '1 nudge' } else { "$nudges nudges" }
+        if (-not $Context.AllowRestart) {
+            Write-DevBoxEscalation -Context $Context -Message "Customization group '$Name' has not started after $minutes minutes and $nudgeText; this run needs the user session, so the box is not restarted."
+            throw "Customization group '$Name' has not started after $minutes minutes, even after $nudgeText. Restart Dev Box '$($Context.DevBoxName)', connect to it once, disconnect without signing out, then run apply again."
+        }
+        if ($Context.EscalationRestarts -ge $script:DevBoxMaxRestarts) {
+            Write-DevBoxEscalation -Context $Context -Message "Customization group '$Name' has not started after $minutes minutes; giving up after $nudgeText and $($Context.EscalationRestarts) restarts."
+            throw "Customization group '$Name' has not started after $minutes minutes, even after $nudgeText and $($Context.EscalationRestarts) restarts of Dev Box '$($Context.DevBoxName)'. Check the box in the developer portal, then run apply again."
+        }
+        $Context.EscalationRestarts++
+        Write-DevBoxEscalation -Context $Context -Message "Customization group '$Name' has not started after $minutes minutes; restarting Dev Box $($Context.DevBoxName) (restart $($Context.EscalationRestarts) of $($script:DevBoxMaxRestarts))."
+        Restart-DevBox -Context $Context
+        # Pending groups survive the restart, so the original group is not created again.
+        $Context.NudgeAfterCreate = $false
+        $nudges++
+        $nudgeName = New-DevBoxNudgeGroup -Context $Context -Name $Name -Index $nudges
+        Write-DevBoxEscalation -Context $Context -Message "Dev Box $($Context.DevBoxName) restarted; queued $nudgeName."
+        $level++
+        $stuckSeconds = 0
     }
     if ($status -notin @('Succeeded', 'Failed', 'ValidationFailed')) {
         throw "Customization group '$Name' did not finish within $($Context.TaskMinutes + 15) minutes (status '$status')."
@@ -2810,6 +3169,10 @@ function Start-DevBoxIfNeeded {
         if ($power -cne 'Running') {
             throw "Dev Box '$($Context.DevBoxName)' did not start (power state '$power')."
         }
+    }
+    if ($created -or $started) {
+        # After every boot the first customization group waits until a second one is queued.
+        $Context.NudgeAfterCreate = $true
     }
     [pscustomobject]@{ Created = $created; Started = $started }
 }
@@ -3129,17 +3492,23 @@ function Get-DevBoxRunFile {
     )
 
     $files = [System.Collections.Generic.List[object]]::new()
-    foreach ($name in $script:DevBoxBinFiles.Keys) {
-        $bytes = $Contents[$script:DevBoxBinFiles[$name]]
-        $files.Add([pscustomobject]@{ Destination = 'bin'; Name = $name; Bytes = $bytes; Sha256 = Get-DevBoxSha256 -Bytes $bytes })
+    $generated = [ordered]@{}
+    if ($Plan.mode -cne 'system') {
+        foreach ($name in $script:DevBoxBinFiles.Keys) {
+            $bytes = $Contents[$script:DevBoxBinFiles[$name]]
+            $files.Add([pscustomobject]@{ Destination = 'bin'; Name = $name; Bytes = $bytes; Sha256 = Get-DevBoxSha256 -Bytes $bytes })
+        }
+        $template = ConvertFrom-DevBoxBytes -Bytes $Contents[$script:DevBoxHandoffTemplate]
+        if ((Get-DevBoxSha256 -Bytes (ConvertTo-DevBoxBytes -Text (Format-DevBoxHandoff -Template $template -Plan $Plan))) -cne $Plan.handoffSha256) {
+            throw 'The handoff does not match the plan. Generate and review a new plan.'
+        }
+        $generated['HANDOFF.md'] = Format-DevBoxHandoff -Template $template -Plan $Plan -RunId $RunId
+        $generated['prompt.txt'] = Format-DevBoxPrompt -Plan $Plan -RunId $RunId
     }
-    $template = ConvertFrom-DevBoxBytes -Bytes $Contents[$script:DevBoxHandoffTemplate]
-    if ((Get-DevBoxSha256 -Bytes (ConvertTo-DevBoxBytes -Text (Format-DevBoxHandoff -Template $template -Plan $Plan))) -cne $Plan.handoffSha256) {
-        throw 'The handoff does not match the plan. Generate and review a new plan.'
-    }
-    $generated = [ordered]@{
-        'HANDOFF.md' = Format-DevBoxHandoff -Template $template -Plan $Plan -RunId $RunId
-        'prompt.txt' = Format-DevBoxPrompt -Plan $Plan -RunId $RunId
+    # global.json sits at the run root: dotnet looks for it from the working directory up.
+    $sdks = @(Get-DevBoxPlanSdk -Plan $Plan)
+    if ($sdks.Count -gt 0) {
+        $generated['global.json'] = Format-DevBoxGlobalJson -Version $sdks[0].version
     }
     foreach ($name in $generated.Keys) {
         $bytes = ConvertTo-DevBoxBytes -Text $generated[$name]
@@ -3149,6 +3518,8 @@ function Get-DevBoxRunFile {
         $bytes = $Contents[$script:DevBoxSmokeFiles[$name]]
         $files.Add([pscustomobject]@{ Destination = 'run'; Name = $name; Bytes = $bytes; Sha256 = Get-DevBoxSha256 -Bytes $bytes })
     }
+    $bytes = ConvertTo-DevBoxBytes -Text (Format-DevBoxNugetConfig -Sources @($Plan.playwright.nugetSources))
+    $files.Add([pscustomobject]@{ Destination = 'run'; Name = 'smoke/nuget.config'; Bytes = $bytes; Sha256 = Get-DevBoxSha256 -Bytes $bytes })
     return $files.ToArray()
 }
 
@@ -3230,16 +3601,81 @@ function Get-DevBoxCompleteArgument {
     }
 }
 
+function Get-DevBoxInitArgument {
+    param([Parameter(Mandatory)][pscustomobject] $Plan)
+
+    if ($Plan.mode -ceq 'system') {
+        return [ordered]@{ Mode = 'System' }
+    }
+    return [ordered]@{ Mode = 'User'; CliVersion = $Plan.copilotCli.version; CliSha256 = $Plan.copilotCli.sha256 }
+}
+
+function Get-DevBoxSmokeArgument {
+    param(
+        [Parameter(Mandatory)][pscustomobject] $Plan,
+        [Parameter(Mandatory)][object[]] $Files,
+        [Parameter(Mandatory)][string] $RunId
+    )
+
+    [ordered]@{
+        RunId         = $RunId
+        ExpectedFiles = (@($Files | Where-Object Destination -ceq 'run' | ForEach-Object { "$($_.Name)=$($_.Sha256)" }) -join ';')
+        UrlBase64     = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes([string] $Plan.playwright.smokeUrl))
+        Headless      = if ($Plan.playwright.headless) { 'true' } else { 'false' }
+    }
+}
+
+function Get-DevBoxLocaleArgument {
+    param(
+        [Parameter(Mandatory)][pscustomobject] $Plan,
+        [Parameter(Mandatory)][ValidateSet('apply', 'verify')][string] $Mode
+    )
+
+    $windows = $Plan.windows
+    [ordered]@{
+        Mode            = $Mode
+        DisplayLanguage = $windows.displayLanguage
+        RegionalFormat  = $windows.regionalFormat
+        SystemLocale    = $windows.systemLocale
+        # Time zone IDs contain spaces, which task arguments do not allow.
+        TimeZoneBase64  = if ($windows.timeZone) { [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($windows.timeZone)) } else { '' }
+    }
+}
+
+function New-DevBoxSdkTask {
+    param(
+        [Parameter(Mandatory)][pscustomobject] $Plan,
+        [Parameter(Mandatory)][hashtable] $Contents
+    )
+
+    $sdks = @(Get-DevBoxPlanSdk -Plan $Plan)
+    if ($sdks.Count -eq 0) {
+        return @()
+    }
+    $sdkScript = Get-DevBoxScriptText -Contents $Contents -Key 'Sdk'
+    for ($index = 0; $index -lt $sdks.Count; $index++) {
+        [pscustomobject]@{
+            displayName = "sdk-$($index + 1)"
+            version     = [string] $sdks[$index].version
+            command     = ConvertTo-DevBoxCommand -ScriptText $sdkScript -Name "install .NET SDK $($sdks[$index].version)" `
+                -Arguments ([ordered]@{ Version = [string] $sdks[$index].version; Sha512 = [string] $sdks[$index].sha512 })
+        }
+    }
+}
+
 function New-DevBoxPlan {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][pscustomobject] $Config,
-        [AllowNull()][pscustomobject] $VisualStudioTarget
+        [AllowNull()][pscustomobject] $VisualStudioTarget,
+        # From Resolve-DevBoxDotnetSdk; required when the configuration lists dotnetSdks.
+        [AllowNull()][object[]] $DotnetSdks
     )
 
+    $mode = Get-DevBoxMode -Config $Config
+    $isSystem = $mode -ceq 'system'
     $devBoxConfig = $Config.devBox
     $timeoutConfig = Get-PropertyValue $Config 'timeouts'
-    $playwrightConfig = Get-PropertyValue $Config 'playwright'
     $visualStudioConfig = Get-PropertyValue $Config 'visualStudio'
     $pool = Get-PropertyValue $devBoxConfig 'pool'
 
@@ -3248,18 +3684,42 @@ function New-DevBoxPlan {
         pool            = if ($pool) { [string] $pool } else { $null }
         createIfMissing = [bool] (Get-DevBoxSetting $devBoxConfig 'createIfMissing' $false)
     }
-    $copilotCli = [ordered]@{
-        version = [string] $Config.copilotCli.version
-        sha256  = [string] $Config.copilotCli.sha256
+    $copilotCli = $null
+    if (-not $isSystem) {
+        $copilotCli = [ordered]@{
+            version = [string] $Config.copilotCli.version
+            sha256  = [string] $Config.copilotCli.sha256
+        }
     }
     $timeouts = [ordered]@{
         runMinutes  = [int] (Get-DevBoxSetting $timeoutConfig 'runMinutes' 120)
         taskMinutes = [int] (Get-DevBoxSetting $timeoutConfig 'taskMinutes' 20)
         pollSeconds = [int] (Get-DevBoxSetting $timeoutConfig 'pollSeconds' 60)
     }
-    $playwright = [ordered]@{
-        smokeUrl = [string] (Get-DevBoxSetting $playwrightConfig 'smokeUrl' 'https://playwright.dev')
+    $playwright = Get-DevBoxPlaywrightSetting -Config $Config
+    $windows = Get-DevBoxWindowsSetting -Config $Config
+    if ($isSystem -and $visualStudioConfig) {
+        throw 'The Visual Studio Installer must never run as SYSTEM on Dev Box; a System-only plan cannot include visualStudio.'
     }
+
+    $sdkConfig = @(@(Get-PropertyValue $Config 'dotnetSdks') | Where-Object { $_ })
+    $sdks = [System.Collections.Generic.List[object]]::new()
+    if ($sdkConfig.Count -gt 0) {
+        $resolvedSdks = @($DotnetSdks | Where-Object { $_ })
+        if ($resolvedSdks.Count -ne $sdkConfig.Count) {
+            throw 'Resolve the .NET SDKs before creating the plan.'
+        }
+        for ($index = 0; $index -lt $sdkConfig.Count; $index++) {
+            $sdk = $resolvedSdks[$index]
+            if ([string] $sdk.channel -cne [string] $sdkConfig[$index].channel -or
+                [string] $sdk.version -cnotmatch '^\d{1,2}\.\d\.\d{3}$' -or [string] $sdk.sha512 -cnotmatch '^[0-9a-f]{128}$') {
+                throw 'The resolved .NET SDKs do not match the configuration.'
+            }
+            $sdks.Add([ordered]@{ channel = [string] $sdk.channel; requested = [string] $sdk.requested; version = [string] $sdk.version; sha512 = [string] $sdk.sha512 })
+        }
+    }
+    $dotnetSdks = $sdks.ToArray()
+
     $visualStudio = $null
     if ($visualStudioConfig) {
         if ($null -eq $VisualStudioTarget) {
@@ -3288,17 +3748,19 @@ function New-DevBoxPlan {
     }
 
     $artifacts = [System.Collections.Generic.List[object]]::new()
-    foreach ($key in $script:DevBoxSystemScripts.Keys) {
+    foreach ($key in (Get-DevBoxScriptKey -Mode $mode -Sdk ($dotnetSdks.Count -gt 0) -Windows ($null -ne $windows))) {
         $record = Get-ArtifactRecord -RelativePath $script:DevBoxSystemScripts[$key]
         Assert-DevBoxScriptText -Text (Get-Content -LiteralPath (Join-Path $script:BundleRoot $record.path) -Raw) -Name $record.path
         $artifacts.Add([pscustomobject][ordered]@{ role = 'system'; name = $key; path = $record.path; sha256 = $record.sha256 })
     }
-    foreach ($name in $script:DevBoxBinFiles.Keys) {
-        $record = Get-ArtifactRecord -RelativePath $script:DevBoxBinFiles[$name]
-        $artifacts.Add([pscustomobject][ordered]@{ role = 'bin'; name = $name; path = $record.path; sha256 = $record.sha256 })
+    if (-not $isSystem) {
+        foreach ($name in $script:DevBoxBinFiles.Keys) {
+            $record = Get-ArtifactRecord -RelativePath $script:DevBoxBinFiles[$name]
+            $artifacts.Add([pscustomobject][ordered]@{ role = 'bin'; name = $name; path = $record.path; sha256 = $record.sha256 })
+        }
+        $record = Get-ArtifactRecord -RelativePath $script:DevBoxHandoffTemplate
+        $artifacts.Add([pscustomobject][ordered]@{ role = 'template'; name = 'HANDOFF.md'; path = $record.path; sha256 = $record.sha256 })
     }
-    $record = Get-ArtifactRecord -RelativePath $script:DevBoxHandoffTemplate
-    $artifacts.Add([pscustomobject][ordered]@{ role = 'template'; name = 'HANDOFF.md'; path = $record.path; sha256 = $record.sha256 })
     foreach ($name in $script:DevBoxSmokeFiles.Keys) {
         $record = Get-ArtifactRecord -RelativePath $script:DevBoxSmokeFiles[$name]
         $artifacts.Add([pscustomobject][ordered]@{ role = 'run'; name = $name; path = $record.path; sha256 = $record.sha256 })
@@ -3307,13 +3769,16 @@ function New-DevBoxPlan {
     $plan = [pscustomobject]@{
         kind          = 'devbox-run'
         planHash      = $null
+        mode          = $mode
         target        = "Dev Box $($devBox.name) in project $($Config.devCenter.project)"
         tenantId      = [string] $Config.tenantId
         devCenter     = [pscustomobject]@{ endpoint = [string] $Config.devCenter.endpoint; project = [string] $Config.devCenter.project }
         devBox        = [pscustomobject] $devBox
-        copilotCli    = [pscustomobject] $copilotCli
+        copilotCli    = if ($copilotCli) { [pscustomobject] $copilotCli } else { $null }
         visualStudio  = if ($visualStudio) { [pscustomobject] $visualStudio } else { $null }
         playwright    = [pscustomobject] $playwright
+        dotnetSdks    = @($dotnetSdks | ForEach-Object { [pscustomobject] $_ })
+        windows       = if ($windows) { [pscustomobject] $windows } else { $null }
         timeouts      = [pscustomobject] $timeouts
         artifacts     = $artifacts.ToArray()
         handoffSha256 = $null
@@ -3324,60 +3789,121 @@ function New-DevBoxPlan {
 
     # Build every command once with a sample run ID so that size problems show up in the plan.
     $contents = Get-DevBoxArtifactContent -Plan $plan
-    $template = ConvertFrom-DevBoxBytes -Bytes $contents[$script:DevBoxHandoffTemplate]
-    $plan.handoffSha256 = Get-DevBoxSha256 -Bytes (ConvertTo-DevBoxBytes -Text (Format-DevBoxHandoff -Template $template -Plan $plan))
-    $plan.promptSha256 = Get-DevBoxSha256 -Bytes (ConvertTo-DevBoxBytes -Text (Format-DevBoxPrompt -Plan $plan))
+    if (-not $isSystem) {
+        $template = ConvertFrom-DevBoxBytes -Bytes $contents[$script:DevBoxHandoffTemplate]
+        $plan.handoffSha256 = Get-DevBoxSha256 -Bytes (ConvertTo-DevBoxBytes -Text (Format-DevBoxHandoff -Template $template -Plan $plan))
+        $plan.promptSha256 = Get-DevBoxSha256 -Bytes (ConvertTo-DevBoxBytes -Text (Format-DevBoxPrompt -Plan $plan))
+    }
     $sampleRunId = '20000101-000000-0000'
     $sampleFiles = Get-DevBoxRunFile -Plan $plan -Contents $contents -RunId $sampleRunId
     $null = @(New-DevBoxStageTask -Contents $contents -Files $sampleFiles -RunId $sampleRunId)
-    $null = ConvertTo-DevBoxCommand -ScriptText (Get-DevBoxScriptText -Contents $contents -Key 'Start') -Name 'start' `
-        -Arguments (Get-DevBoxStartArgument -Plan $plan -Files $sampleFiles -RunId $sampleRunId -EncryptedToken ('A' * 512))
+    $null = ConvertTo-DevBoxCommand -ScriptText (Get-DevBoxScriptText -Contents $contents -Key 'Initialize') -Name 'initialize' -Arguments (Get-DevBoxInitArgument -Plan $plan)
+    $null = @(New-DevBoxSdkTask -Plan $plan -Contents $contents)
+    if ($isSystem) {
+        $null = ConvertTo-DevBoxCommand -ScriptText (Get-DevBoxScriptText -Contents $contents -Key 'Smoke') -Name 'smoke' `
+            -Arguments (Get-DevBoxSmokeArgument -Plan $plan -Files $sampleFiles -RunId $sampleRunId)
+    }
+    else {
+        $null = ConvertTo-DevBoxCommand -ScriptText (Get-DevBoxScriptText -Contents $contents -Key 'Start') -Name 'start' `
+            -Arguments (Get-DevBoxStartArgument -Plan $plan -Files $sampleFiles -RunId $sampleRunId -EncryptedToken ('A' * 512))
+    }
     $null = ConvertTo-DevBoxCommand -ScriptText (Get-DevBoxScriptText -Contents $contents -Key 'Complete') -Name 'complete' `
-        -Arguments (Get-DevBoxCompleteArgument -Plan $plan -RunId $sampleRunId -StopIfRunning $true)
+        -Arguments (Get-DevBoxCompleteArgument -Plan $plan -RunId $sampleRunId -StopIfRunning (-not $isSystem))
+    if ($windows) {
+        foreach ($action in @('start', 'status')) {
+            $null = ConvertTo-DevBoxCommand -ScriptText (Get-DevBoxScriptText -Contents $contents -Key 'Language') -Name "language $action" `
+                -Arguments ([ordered]@{ Language = $windows.displayLanguage; Action = $action })
+        }
+        foreach ($localeMode in @('apply', 'verify')) {
+            $null = ConvertTo-DevBoxCommand -ScriptText (Get-DevBoxScriptText -Contents $contents -Key 'Locale') -Name "locale $localeMode" `
+                -Arguments (Get-DevBoxLocaleArgument -Plan $plan -Mode $localeMode)
+        }
+    }
 
-    $start = if ($devBox.createIfMissing) {
-        "Start Dev Box $($devBox.name) if it is not running; create it in pool $($devBox.pool) if it does not exist"
+    $steps = [System.Collections.Generic.List[string]]::new()
+    $steps.Add($(if ($devBox.createIfMissing) {
+                "Start Dev Box $($devBox.name) if it is not running; create it in pool $($devBox.pool) if it does not exist"
+            }
+            else {
+                "Start Dev Box $($devBox.name) if it is not running"
+            }))
+    if ($windows) {
+        $zone = if ($windows.timeZone) { ", time zone $($windows.timeZone)" } else { '' }
+        $steps.Add("System tasks: install the $($windows.displayLanguage) language pack in a detached SYSTEM scheduled task (about 15 minutes) and wait for it")
+        $steps.Add("System task: set system locale $($windows.systemLocale), display language $($windows.displayLanguage), formats $($windows.regionalFormat)$zone for the machine, the welcome screen and new users; then restart the box and read the settings back")
+    }
+    if ($isSystem) {
+        $steps.Add("System task: prepare $($script:DevBoxBase) (no user session, Copilot CLI or token is used)")
     }
     else {
-        "Start Dev Box $($devBox.name) if it is not running"
+        $steps.Add("System task: prepare $($script:DevBoxBase), install Copilot CLI $($copilotCli.version) (SHA-256 $($copilotCli.sha256)), register the Visual Studio helper and create a one-run RSA key")
     }
-    $agentWork = if ($visualStudio) {
-        "Visual Studio 18 $($visualStudio.channel) $($visualStudio.edition) at $($visualStudio.minimumVersion) or later with $(@($visualStudio.components) -join ', '), then a headed Playwright smoke test of $($playwright.smokeUrl)"
+    foreach ($sdk in $dotnetSdks) {
+        $steps.Add("System task: install .NET SDK $($sdk.version) from builds.dotnet.microsoft.com if it is missing, checked against SHA-512 $($sdk.sha512)")
+    }
+    $pin = if ($dotnetSdks.Count -gt 0) { ", global.json pinning .NET SDK $($dotnetSdks[0].version)" } else { '' }
+    $sources = "nuget.config with only $(@($playwright.nugetSources) -join ', ')"
+    $view = if ($playwright.headless) { 'headless' } else { 'headed' }
+    if ($isSystem) {
+        $steps.Add("System task: stage the smoke project ($sources$pin), each file checked against its SHA-256")
+        $steps.Add("System task: build the smoke project, install Playwright's bundled Chromium and run a $view smoke test of $($playwright.smokeUrl) as SYSTEM")
+        $steps.Add('System task: record the facts and zip the evidence')
     }
     else {
-        "a headed Playwright smoke test of $($playwright.smokeUrl)"
+        $agentWork = if ($visualStudio) {
+            "Visual Studio 18 $($visualStudio.channel) $($visualStudio.edition) at $($visualStudio.minimumVersion) or later with $(@($visualStudio.components) -join ', '), then a headed Playwright smoke test of $($playwright.smokeUrl)"
+        }
+        else {
+            "a headed Playwright smoke test of $($playwright.smokeUrl)"
+        }
+        $steps.Add("System task: stage the launcher, the Visual Studio helper, HANDOFF.md, the prompt and the smoke project ($sources$pin), each checked against its SHA-256")
+        $steps.Add("System task: encrypt your GitHub token to the box key and start Copilot CLI as the signed-in user (--allow-all, up to $($timeouts.runMinutes) minutes)")
+        $steps.Add("On the box, Copilot CLI follows HANDOFF.md: $agentWork")
+        $steps.Add("System task every $($timeouts.pollSeconds) seconds: report the run state")
+        $steps.Add('System task: stop the run if it is still going, delete the token material, record vswhere and installer facts, and zip the evidence')
     }
-    $plan.steps = @(
-        $start
-        "System task: prepare $($script:DevBoxBase), install Copilot CLI $($copilotCli.version) (SHA-256 $($copilotCli.sha256)), register the Visual Studio helper and create a one-run RSA key"
-        'System task: stage the launcher, the Visual Studio helper, HANDOFF.md, the prompt and the smoke project, each checked against its SHA-256'
-        "System task: encrypt your GitHub token to the box key and start Copilot CLI as the signed-in user (--allow-all, up to $($timeouts.runMinutes) minutes)"
-        "On the box, Copilot CLI follows HANDOFF.md: $agentWork"
-        "System task every $($timeouts.pollSeconds) seconds: report the run state"
-        'System task: stop the run if it is still going, delete the token material, record vswhere and installer facts, and zip the evidence'
-        "System tasks: download the evidence in $($script:DevBoxChunkBytes / 1000000) MB chunks and check its SHA-256"
-        'Host: verify the facts, Visual Studio, the Playwright artifacts and scan the evidence for tokens'
-    )
+    $steps.Add("System tasks: download the evidence in $($script:DevBoxChunkBytes / 1000000) MB chunks and check its SHA-256")
+    $verified = @(if ($isSystem) { 'the facts'; 'the smoke build' } else { 'the facts' })
+    if ($visualStudio) { $verified += 'Visual Studio' }
+    if ($dotnetSdks.Count -gt 0) { $verified += 'the .NET SDK' }
+    if ($windows) { $verified += 'the Windows language settings' }
+    $steps.Add("Host: verify $($verified -join ', '), the Playwright artifacts and scan the evidence for tokens")
+    $plan.steps = $steps.ToArray()
 
     $warnings = [System.Collections.Generic.List[string]]::new()
-    $warnings.Add("The box needs a signed-in user session; it may be disconnected. After the box restarts, or on a new box, connect once and disconnect without signing out.")
-    if ($devBox.createIfMissing) {
-        $warnings.Add("If Dev Box $($devBox.name) does not exist, apply creates it in pool $($devBox.pool), which is billed, and then stops because a new box has no user session.")
+    if ($isSystem) {
+        $warnings.Add("System-only run: everything runs as SYSTEM, without a user session, Copilot CLI or GitHub token. Playwright uses its bundled Chromium from cdn.playwright.dev; Edge cannot start as SYSTEM.")
+        $warnings.Add("If a customization group stays NotStarted, apply queues a trivial nudge group and then restarts the box (up to $($script:DevBoxMaxRestarts) times). A restart ends any session that is signed in to the box.")
+        if ($devBox.createIfMissing) {
+            $warnings.Add("If Dev Box $($devBox.name) does not exist, apply creates it in pool $($devBox.pool), which is billed.")
+        }
+        if ($windows) {
+            $warnings.Add("The Windows step changes machine-wide language settings and restarts the box. Profiles that already exist on the box keep their own settings. That the first sign-in shows a $($windows.displayLanguage) UI is not verified yet.")
+        }
     }
-    if ($visualStudio) {
-        $warnings.Add('Installing or updating internal Visual Studio builds unattended is unproven: in the spike the elevated installer could not sign in to vsdrop. If the box is below the minimum version, expect a failed Visual Studio check.')
+    else {
+        $warnings.Add("The box needs a signed-in user session; it may be disconnected. After the box restarts, or on a new box, connect once and disconnect without signing out.")
+        if ($devBox.createIfMissing) {
+            $warnings.Add("If Dev Box $($devBox.name) does not exist, apply creates it in pool $($devBox.pool), which is billed, and then stops because a new box has no user session.")
+        }
+        if ($visualStudio) {
+            $warnings.Add('Installing or updating internal Visual Studio builds unattended is unproven: in the spike the elevated installer could not sign in to vsdrop. If the box is below the minimum version, expect a failed Visual Studio check.')
+        }
+        $warnings.Add('Copilot CLI runs on the box as you with --allow-all and uses AI credits. You are a local administrator there, so the Visual Studio helper limits the agent but is not a security boundary.')
     }
-    $warnings.Add('Copilot CLI runs on the box as you with --allow-all and uses AI credits. You are a local administrator there, so the Visual Studio helper limits the agent but is not a security boundary.')
     $plan.warnings = $warnings.ToArray()
 
     $hashInput = [ordered]@{
         kind          = 'devbox-run'
+        mode          = $mode
         tenantId      = $plan.tenantId
         devCenter     = [ordered]@{ endpoint = $plan.devCenter.endpoint; project = $plan.devCenter.project }
         devBox        = $devBox
         copilotCli    = $copilotCli
         visualStudio  = $visualStudio
         playwright    = $playwright
+        dotnetSdks    = $dotnetSdks
+        windows       = $windows
         timeouts      = $timeouts
         artifacts     = @($plan.artifacts | ForEach-Object { [ordered]@{ role = $_.role; name = $_.name; path = $_.path; sha256 = $_.sha256 } })
         handoffSha256 = $plan.handoffSha256
@@ -3508,15 +4034,29 @@ function New-DevBoxCheck {
     [pscustomobject]@{ name = $Name; passed = $Passed; detail = $Detail }
 }
 
+function Test-UiLanguageMatch {
+    param(
+        [AllowNull()][AllowEmptyCollection()][string[]] $Languages,
+        [Parameter(Mandatory)][string] $Expected
+    )
+
+    # After the restart Get-SystemPreferredUILanguage can report the neutral language (ja for ja-JP).
+    $first = @($Languages | Where-Object { $_ }) | Select-Object -First 1
+    return [bool] $first -and ($first -ceq $Expected -or $first -ceq $Expected.Split('-')[0])
+}
+
 function Test-DevBoxEvidence {
     param(
         [Parameter(Mandatory)][pscustomobject] $Plan,
         [Parameter(Mandatory)][string] $EvidenceDirectory,
-        [Parameter(Mandatory)][string] $RunId
+        [Parameter(Mandatory)][string] $RunId,
+        # What the host saw from SYSTEM task output during the run.
+        [AllowNull()][pscustomobject] $HostFacts
     )
 
     # Only facts recorded by the SYSTEM tasks and files checked here count; result.json
     # is written by the on-box agent and is informational.
+    $isSystem = $Plan.mode -ceq 'system'
     $checks = [System.Collections.Generic.List[object]]::new()
     $facts = Read-DevBoxJsonFile -Path (Join-Path $EvidenceDirectory 'system\facts.json')
     $factsValid = $null -ne $facts -and (Get-PropertyValue $facts 'schemaVersion') -eq 1 -and [string] (Get-PropertyValue $facts 'runId') -ceq $RunId
@@ -3525,15 +4065,31 @@ function Test-DevBoxEvidence {
         $facts = $null
     }
 
-    $copilotExit = [string] (Get-PropertyValue $facts 'copilotExit')
-    $checks.Add((New-DevBoxCheck -Name 'copilot-exit' -Passed ($copilotExit -ceq '0') -Detail "Copilot CLI exit code: '$copilotExit'."))
-    $taskFound = (Get-PropertyValue $facts 'taskFound') -eq $true
-    $taskResult = Get-PropertyValue $facts 'taskLastResult'
-    $checks.Add((New-DevBoxCheck -Name 'copilot-task' -Passed ($taskFound -and (Test-JsonInteger $taskResult) -and $taskResult -eq 0) `
-                -Detail "Scheduled task found: $taskFound; last result: '$taskResult'."))
-    $stopped = Get-PropertyValue $facts 'stoppedByHost'
-    $checks.Add((New-DevBoxCheck -Name 'finished-in-time' -Passed ($stopped -is [bool] -and -not $stopped) `
-                -Detail $(if ($stopped -eq $true) { 'The host stopped the run.' } else { 'The run ended on its own.' })))
+    $smoke = $null
+    if ($isSystem) {
+        $smoke = Read-DevBoxJsonFile -Path (Join-Path $EvidenceDirectory 'system\smoke.json')
+        if ($null -eq $smoke -or (Get-PropertyValue $smoke 'schemaVersion') -ne 1 -or [string] (Get-PropertyValue $smoke 'runId') -cne $RunId) {
+            $smoke = $null
+        }
+        $exits = foreach ($name in @('buildExit', 'installExit', 'smokeExit')) {
+            $value = Get-PropertyValue $smoke $name
+            [pscustomobject]@{ name = $name; value = $value; passed = (Test-JsonInteger $value) -and $value -eq 0 }
+        }
+        $smokePassed = $null -ne $smoke -and @($exits | Where-Object { -not $_.passed }).Count -eq 0
+        $smokeDetail = if ($null -eq $smoke) { 'system/smoke.json is missing, invalid or for another run.' } else { 'Exit codes: ' + (@($exits | ForEach-Object { "$($_.name) '$($_.value)'" }) -join ', ') + '.' }
+        $checks.Add((New-DevBoxCheck -Name 'smoke' -Passed $smokePassed -Detail $smokeDetail))
+    }
+    else {
+        $copilotExit = [string] (Get-PropertyValue $facts 'copilotExit')
+        $checks.Add((New-DevBoxCheck -Name 'copilot-exit' -Passed ($copilotExit -ceq '0') -Detail "Copilot CLI exit code: '$copilotExit'."))
+        $taskFound = (Get-PropertyValue $facts 'taskFound') -eq $true
+        $taskResult = Get-PropertyValue $facts 'taskLastResult'
+        $checks.Add((New-DevBoxCheck -Name 'copilot-task' -Passed ($taskFound -and (Test-JsonInteger $taskResult) -and $taskResult -eq 0) `
+                    -Detail "Scheduled task found: $taskFound; last result: '$taskResult'."))
+        $stopped = Get-PropertyValue $facts 'stoppedByHost'
+        $checks.Add((New-DevBoxCheck -Name 'finished-in-time' -Passed ($stopped -is [bool] -and -not $stopped) `
+                    -Detail $(if ($stopped -eq $true) { 'The host stopped the run.' } else { 'The run ended on its own.' })))
+    }
 
     $visualStudio = $Plan.visualStudio
     if ($visualStudio) {
@@ -3573,6 +4129,45 @@ function Test-DevBoxEvidence {
                     -Detail $(if ($manifestFailure -eq $true) { "An installer log says 'Unable to download the channel manifest'." } else { "$logCount installer logs checked." })))
     }
 
+    $planSdks = @(Get-DevBoxPlanSdk -Plan $Plan)
+    if ($planSdks.Count -gt 0) {
+        $reported = @(@(Get-PropertyValue $HostFacts 'dotnetSdks') | Where-Object { $_ } | ForEach-Object { [string] (Get-PropertyValue $_ 'version') })
+        $missing = @($planSdks | Where-Object { $reported -cnotcontains [string] $_.version } | ForEach-Object { [string] $_.version })
+        $sdkPassed = $missing.Count -eq 0
+        $sdkDetail = if ($sdkPassed) { ".NET SDK $(@($planSdks | ForEach-Object version) -join ', ') reported installed by the SYSTEM task." } else { ".NET SDK $($missing -join ', ') was not reported installed." }
+        if ($isSystem) {
+            $used = [string] (Get-PropertyValue $smoke 'dotnetVersion')
+            $sdkPassed = $sdkPassed -and $used -ceq [string] $planSdks[0].version
+            $sdkDetail += " The smoke build used .NET SDK '$used'; global.json pins $($planSdks[0].version)."
+        }
+        $checks.Add((New-DevBoxCheck -Name 'dotnet-sdk' -Passed $sdkPassed -Detail $sdkDetail))
+    }
+
+    $windows = $Plan.windows
+    if ($windows) {
+        $seen = Get-PropertyValue $HostFacts 'windows'
+        $languages = @(Get-PropertyValue $seen 'uiLanguages')
+        $problems = [System.Collections.Generic.List[string]]::new()
+        if ($null -eq $seen) {
+            $problems.Add('the settings were not read back')
+        }
+        else {
+            if ([string] (Get-PropertyValue $seen 'systemLocale') -cne $windows.systemLocale) { $problems.Add("system locale '$(Get-PropertyValue $seen 'systemLocale')'") }
+            if (-not (Test-UiLanguageMatch -Languages $languages -Expected $windows.displayLanguage)) { $problems.Add("UI language '$($languages -join ',')'") }
+            if ([string] (Get-PropertyValue $seen 'culture') -cne $windows.regionalFormat) { $problems.Add("formats '$(Get-PropertyValue $seen 'culture')'") }
+            if ($windows.timeZone -and [string] (Get-PropertyValue $seen 'timeZone') -cne $windows.timeZone) { $problems.Add("time zone '$(Get-PropertyValue $seen 'timeZone')'") }
+            if ([string] (Get-PropertyValue $seen 'defaultLocale') -cne $windows.regionalFormat) { $problems.Add("welcome screen formats '$(Get-PropertyValue $seen 'defaultLocale')'") }
+            if ([string] (Get-PropertyValue $seen 'defaultUserLocale') -cne $windows.regionalFormat) { $problems.Add("new-user formats '$(Get-PropertyValue $seen 'defaultUserLocale')'") }
+        }
+        $windowsDetail = if ($problems.Count -eq 0) {
+            "After the restart: system locale $($windows.systemLocale), UI $($languages -join ','), formats $($windows.regionalFormat) for SYSTEM, the welcome screen and new users. The first sign-in is not checked."
+        }
+        else {
+            "Expected display language $($windows.displayLanguage), formats $($windows.regionalFormat), system locale $($windows.systemLocale); found $($problems -join ', ')."
+        }
+        $checks.Add((New-DevBoxCheck -Name 'windows-locale' -Passed ($problems.Count -eq 0) -Detail $windowsDetail))
+    }
+
     $pwDirectory = Join-Path $EvidenceDirectory 'run\pw'
     foreach ($name in $script:DevBoxPlaywrightFiles.Keys) {
         $path = Join-Path $pwDirectory $name
@@ -3594,8 +4189,16 @@ function Test-DevBoxEvidence {
     }
     $pwResult = Read-DevBoxJsonFile -Path (Join-Path $pwDirectory 'pw-result.json')
     $pwExit = Get-PropertyValue $pwResult 'exitCode'
-    $pwPassed = (Test-JsonInteger $pwExit) -and $pwExit -eq 0 -and (Get-PropertyValue $pwResult 'headed') -eq $true
-    $checks.Add((New-DevBoxCheck -Name 'playwright-result' -Passed $pwPassed -Detail "pw-result.json exit code: '$pwExit', headed: '$(Get-PropertyValue $pwResult 'headed')'."))
+    $pwHeaded = Get-PropertyValue $pwResult 'headed'
+    $pwBrowser = [string] (Get-PropertyValue $pwResult 'browser')
+    $wantHeaded = -not [bool] (Get-PropertyValue $Plan.playwright 'headless')
+    $wantBrowser = [string] (Get-PropertyValue $Plan.playwright 'browser')
+    if (-not $wantBrowser) {
+        $wantBrowser = 'msedge'
+    }
+    $pwPassed = (Test-JsonInteger $pwExit) -and $pwExit -eq 0 -and $pwHeaded -is [bool] -and $pwHeaded -eq $wantHeaded -and $pwBrowser -ceq $wantBrowser
+    $checks.Add((New-DevBoxCheck -Name 'playwright-result' -Passed $pwPassed `
+                -Detail "pw-result.json exit code: '$pwExit', headed: '$pwHeaded', browser: '$pwBrowser'; the plan needs headed $wantHeaded, browser $wantBrowser."))
 
     $findings = @(Find-DevBoxSecretPattern -Directory $EvidenceDirectory)
     $secretDetail = if ($findings.Count -eq 0) { 'No token patterns found.' } else { 'Possible secrets: ' + (@($findings | ForEach-Object { "$($_.file) ($($_.kind))" }) -join ', ') + '. Review and delete the evidence.' }
@@ -3662,6 +4265,118 @@ function Get-DevBoxEvidence {
     [System.IO.File]::WriteAllBytes($Path, $zipBytes)
 }
 
+function Invoke-DevBoxSdkStep {
+    param(
+        [Parameter(Mandatory)][pscustomobject] $Context,
+        [Parameter(Mandatory)][pscustomobject] $Plan,
+        [Parameter(Mandatory)][hashtable] $Contents,
+        [Parameter(Mandatory)][string] $RunId
+    )
+
+    $tasks = @(New-DevBoxSdkTask -Plan $Plan -Contents $Contents)
+    if ($tasks.Count -eq 0) {
+        return , @()
+    }
+    Write-Information "Installing .NET SDK $(@($tasks | ForEach-Object version) -join ', ')."
+    $output = Invoke-DevBoxTaskGroup -Context $Context -Name "akadevmon-$RunId-sdk" -Tasks $tasks
+    $results = foreach ($task in $tasks) {
+        $lines = $output[$task.displayName]
+        if ((Get-DevBoxOutputValue -Lines $lines -Key 'SDK_OK') -cne $task.version) {
+            throw ".NET SDK $($task.version) was not installed."
+        }
+        $state = if ((Get-DevBoxOutputValue -Lines $lines -Key 'SDK_PRESENT') -ceq $task.version) { 'present' } else { 'installed' }
+        Write-Information ".NET SDK $($task.version): $state."
+        [pscustomobject][ordered]@{ version = $task.version; state = $state }
+    }
+    return , @($results)
+}
+
+function Invoke-DevBoxWindowsStep {
+    param(
+        [Parameter(Mandatory)][pscustomobject] $Context,
+        [Parameter(Mandatory)][pscustomobject] $Plan,
+        [Parameter(Mandatory)][hashtable] $Contents,
+        [Parameter(Mandatory)][string] $RunId
+    )
+
+    $windows = $Plan.windows
+    $language = $windows.displayLanguage
+    $languageScript = Get-DevBoxScriptText -Contents $Contents -Key 'Language'
+    $startTask = [pscustomobject]@{
+        displayName = 'lang-start'
+        command     = ConvertTo-DevBoxCommand -ScriptText $languageScript -Name 'language start' -Arguments ([ordered]@{ Language = $language; Action = 'start' })
+    }
+    $statusTask = [pscustomobject]@{
+        displayName = 'lang-status'
+        command     = ConvertTo-DevBoxCommand -ScriptText $languageScript -Name 'language status' -Arguments ([ordered]@{ Language = $language; Action = 'status' })
+    }
+    $maxPolls = [int] [Math]::Ceiling($script:DevBoxLanguageMinutes * 60 / $script:DevBoxLanguagePollSeconds)
+
+    # Install-Language outlives a customization task, so it runs in a detached SYSTEM
+    # scheduled task and later groups only read its state.
+    Write-Information "Installing the $language language pack; this takes about 15 minutes."
+    $starts = 1
+    $polls = 0
+    $lines = (Invoke-DevBoxTaskGroup -Context $Context -Name "akadevmon-$RunId-lang-start" -Tasks @($startTask))['lang-start']
+    while ($true) {
+        $state = [string] (Get-DevBoxOutputValue -Lines $lines -Key 'LANG_STATE')
+        if ($state -ceq 'done') {
+            break
+        }
+        if ($state -ceq 'failed') {
+            $notes = @($lines | Where-Object { $_ -and $_.StartsWith('NOTE:', [StringComparison]::Ordinal) } | ForEach-Object { $_.Substring(5) })
+            throw "Installing the $language language pack failed: $($notes -join ' | ')"
+        }
+        if ($state -ceq 'interrupted') {
+            if ($starts -ge $script:DevBoxLanguageMaxStarts) {
+                throw "The $language language pack install stopped before it finished $starts times."
+            }
+            $starts++
+            Write-Information "The $language language pack install stopped before it finished; starting it again ($starts of $($script:DevBoxLanguageMaxStarts))."
+            $lines = (Invoke-DevBoxTaskGroup -Context $Context -Name "akadevmon-$RunId-lang-start-$starts" -Tasks @($startTask))['lang-start']
+            continue
+        }
+        if ($state -cnotin @('started', 'running')) {
+            throw "The language pack step reported '$state'."
+        }
+        $polls++
+        if ($polls -gt $maxPolls) {
+            throw "The $language language pack was not installed within $($script:DevBoxLanguageMinutes) minutes."
+        }
+        Wait-DevBoxInterval -Seconds $script:DevBoxLanguagePollSeconds
+        $lines = (Invoke-DevBoxTaskGroup -Context $Context -Name "akadevmon-$RunId-lang-status-$polls" -Tasks @($statusTask))['lang-status']
+        Write-Information "Language pack: $(Get-DevBoxOutputValue -Lines $lines -Key 'LANG_STATE') (check $polls)."
+    }
+
+    $localeScript = Get-DevBoxScriptText -Contents $Contents -Key 'Locale'
+    Write-Information "Setting the machine language settings to $language."
+    $applyCommand = ConvertTo-DevBoxCommand -ScriptText $localeScript -Name 'locale apply' -Arguments (Get-DevBoxLocaleArgument -Plan $Plan -Mode 'apply')
+    $lines = (Invoke-DevBoxTaskGroup -Context $Context -Name "akadevmon-$RunId-locale" `
+            -Tasks @([pscustomobject]@{ displayName = 'locale-apply'; command = $applyCommand }))['locale-apply']
+    if (@($lines) -cnotcontains 'LOCALE_APPLIED') {
+        throw 'The Windows language settings were not applied.'
+    }
+
+    Write-Information 'Restarting the box so that the language settings take effect.'
+    Restart-DevBox -Context $Context
+    $verifyCommand = ConvertTo-DevBoxCommand -ScriptText $localeScript -Name 'locale verify' -Arguments (Get-DevBoxLocaleArgument -Plan $Plan -Mode 'verify')
+    $lines = (Invoke-DevBoxTaskGroup -Context $Context -Name "akadevmon-$RunId-locale-verify" `
+            -Tasks @([pscustomobject]@{ displayName = 'locale-verify'; command = $verifyCommand }))['locale-verify']
+    if (@($lines) -cnotcontains 'LOCALE_VERIFIED') {
+        throw 'The Windows language settings were not read back after the restart.'
+    }
+    [pscustomobject][ordered]@{
+        languagePackStarts = $starts
+        systemLocale       = [string] (Get-DevBoxOutputValue -Lines $lines -Key 'SYSTEM_LOCALE')
+        uiLanguages        = @(([string] (Get-DevBoxOutputValue -Lines $lines -Key 'UI_LANGUAGE')).Split(',') | Where-Object { $_ })
+        timeZone           = [string] (Get-DevBoxOutputValue -Lines $lines -Key 'TIME_ZONE')
+        culture            = [string] (Get-DevBoxOutputValue -Lines $lines -Key 'CULTURE')
+        defaultLocale      = [string] (Get-DevBoxOutputValue -Lines $lines -Key 'DEFAULT_LOCALE')
+        defaultUserLocale  = [string] (Get-DevBoxOutputValue -Lines $lines -Key 'DEFAULTUSER_LOCALE')
+        rebootPending      = (Get-DevBoxOutputValue -Lines $lines -Key 'REBOOT_PENDING') -ceq 'True'
+    }
+}
+
 function Invoke-DevBoxRunPlan {
     [CmdletBinding()]
     param(
@@ -3674,17 +4389,19 @@ function Invoke-DevBoxRunPlan {
         throw "Approval hash mismatch. Expected '$ExpectedPlanHash'; current plan is '$($Plan.planHash)'. Review the new plan before applying."
     }
     $contents = Get-DevBoxArtifactContent -Plan $Plan
+    $isSystem = $Plan.mode -ceq 'system'
     $runId = New-DevBoxRunId
     $files = Get-DevBoxRunFile -Plan $Plan -Contents $contents -RunId $runId
     $stageTasks = @(New-DevBoxStageTask -Contents $contents -Files $files -RunId $runId)
     $initCommand = ConvertTo-DevBoxCommand -ScriptText (Get-DevBoxScriptText -Contents $contents -Key 'Initialize') -Name 'initialize' `
-        -Arguments ([ordered]@{ CliVersion = $Plan.copilotCli.version; CliSha256 = $Plan.copilotCli.sha256 })
+        -Arguments (Get-DevBoxInitArgument -Plan $Plan)
 
     $runDirectory = Join-Path ([System.IO.Path]::GetFullPath($EvidenceDirectory)) $runId
     if (Test-Path -LiteralPath $runDirectory) {
         throw "'$runDirectory' already exists."
     }
-    $context = New-DevBoxContext -Endpoint $Plan.devCenter.endpoint -Project $Plan.devCenter.project -DevBoxName $Plan.devBox.name -TaskMinutes $Plan.timeouts.taskMinutes
+    $context = New-DevBoxContext -Endpoint $Plan.devCenter.endpoint -Project $Plan.devCenter.project -DevBoxName $Plan.devBox.name `
+        -TaskMinutes $Plan.timeouts.taskMinutes -AllowRestart:$isSystem
     $context.HostDirectory = Join-Path $runDirectory 'host'
     New-Item -ItemType Directory -Path $context.HostDirectory -Force | Out-Null
     $boxEvidence = "$($script:DevBoxBase)\verify\$runId\evidence.zip"
@@ -3693,6 +4410,7 @@ function Invoke-DevBoxRunPlan {
         status            = $null
         runId             = $runId
         planHash          = $Plan.planHash
+        mode              = $Plan.mode
         devBox            = $Plan.devBox.name
         message           = $null
         timedOut          = $false
@@ -3702,28 +4420,48 @@ function Invoke-DevBoxRunPlan {
         skipped           = @()
         checks            = @()
     }
+    # What the host saw from SYSTEM task output, kept next to the evidence and checked with it.
+    $hostFacts = [ordered]@{ schemaVersion = 1; runId = $runId; mode = $Plan.mode; dotnetSdks = @(); windows = $null }
     $github = $null
     $launched = $false
     $completed = $false
     try {
         $context.PrivateDirectory = New-PrivateDirectory
-        $github = Get-DevBoxGitHubToken
-        Write-Information "Run $runId on Dev Box $($Plan.devBox.name); GitHub token from $($github.Source)."
+        if ($isSystem) {
+            Write-Information "Run $runId on Dev Box $($Plan.devBox.name), System-only."
+        }
+        else {
+            $github = Get-DevBoxGitHubToken
+            Write-Information "Run $runId on Dev Box $($Plan.devBox.name); GitHub token from $($github.Source)."
+        }
         $null = Start-DevBoxIfNeeded -Context $context -Plan $Plan
+
+        if ($Plan.windows) {
+            $hostFacts.windows = Invoke-DevBoxWindowsStep -Context $context -Plan $Plan -Contents $contents -RunId $runId
+        }
 
         Write-Information 'Preparing the box.'
         $init = (Invoke-DevBoxTaskGroup -Context $context -Name "akadevmon-$runId-init" `
                 -Tasks @([pscustomobject]@{ displayName = 'initialize'; command = $initCommand }))['initialize']
-        if (@($init) -ccontains 'NO_USER_SESSION') {
-            $result.status = 'NoUserSession'
-            $result.message = "Dev Box $($Plan.devBox.name) has no signed-in user session. Connect to it once, disconnect without signing out, then run the same apply command again."
-            return [pscustomobject] $result
+        if ($isSystem) {
+            if (@($init) -cnotcontains 'SYSTEM_OK') {
+                throw 'The box was not prepared.'
+            }
         }
-        $publicKey = Get-DevBoxOutputValue -Lines $init -Key 'PUBKEY'
-        if (@($init) -cnotcontains 'BOOTSTRAP_OK' -or -not $publicKey) {
-            throw 'The box was not prepared.'
+        else {
+            if (@($init) -ccontains 'NO_USER_SESSION') {
+                $result.status = 'NoUserSession'
+                $result.message = "Dev Box $($Plan.devBox.name) has no signed-in user session. Connect to it once, disconnect without signing out, then run the same apply command again."
+                return [pscustomobject] $result
+            }
+            $publicKey = Get-DevBoxOutputValue -Lines $init -Key 'PUBKEY'
+            if (@($init) -cnotcontains 'BOOTSTRAP_OK' -or -not $publicKey) {
+                throw 'The box was not prepared.'
+            }
+            Write-Information "Box prepared for $(Get-DevBoxOutputValue -Lines $init -Key 'USER') (Copilot CLI $(Get-DevBoxOutputValue -Lines $init -Key 'CLI'))."
         }
-        Write-Information "Box prepared for $(Get-DevBoxOutputValue -Lines $init -Key 'USER') (Copilot CLI $(Get-DevBoxOutputValue -Lines $init -Key 'CLI'))."
+
+        $hostFacts.dotnetSdks = Invoke-DevBoxSdkStep -Context $context -Plan $Plan -Contents $contents -RunId $runId
 
         Write-Information "Staging $($stageTasks.Count) files."
         $staged = Invoke-DevBoxTaskGroup -Context $context -Name "akadevmon-$runId-stage" -Tasks $stageTasks
@@ -3734,50 +4472,64 @@ function Invoke-DevBoxRunPlan {
             }
         }
 
-        $encrypted = Protect-DevBoxToken -PublicKeyXml $publicKey -Token $github.Token
-        $startCommand = ConvertTo-DevBoxCommand -ScriptText (Get-DevBoxScriptText -Contents $contents -Key 'Start') -Name 'start' `
-            -Arguments (Get-DevBoxStartArgument -Plan $Plan -Files $files -RunId $runId -EncryptedToken $encrypted)
-        Write-Information 'Starting Copilot CLI on the box.'
-        $launched = $true
-        $start = (Invoke-DevBoxTaskGroup -Context $context -Name "akadevmon-$runId-start" `
-                -Tasks @([pscustomobject]@{ displayName = 'start'; command = $startCommand }))['start']
-        if (@($start) -ccontains 'NO_USER_SESSION') {
-            $launched = $false
-            $result.status = 'NoUserSession'
-            $result.message = "Dev Box $($Plan.devBox.name) has no signed-in user session. Connect to it once, disconnect without signing out, then run the same apply command again."
-            return [pscustomobject] $result
+        if ($isSystem) {
+            $smokeCommand = ConvertTo-DevBoxCommand -ScriptText (Get-DevBoxScriptText -Contents $contents -Key 'Smoke') -Name 'smoke' `
+                -Arguments (Get-DevBoxSmokeArgument -Plan $Plan -Files $files -RunId $runId)
+            Write-Information 'Building and running the smoke test as SYSTEM.'
+            $launched = $true
+            $smoke = (Invoke-DevBoxTaskGroup -Context $context -Name "akadevmon-$runId-smoke" `
+                    -Tasks @([pscustomobject]@{ displayName = 'smoke'; command = $smokeCommand }))['smoke']
+            if (@($smoke) -cnotcontains 'SMOKE_DONE') {
+                throw 'The smoke test did not finish.'
+            }
+            Write-Information ".NET $(Get-DevBoxOutputValue -Lines $smoke -Key 'DOTNET_VERSION'); build exit $(Get-DevBoxOutputValue -Lines $smoke -Key 'BUILD_EXIT'), Chromium install exit $(Get-DevBoxOutputValue -Lines $smoke -Key 'INSTALL_EXIT'), smoke exit $(Get-DevBoxOutputValue -Lines $smoke -Key 'SMOKE_EXIT')."
         }
-        if (@($start) -cnotcontains 'LAUNCH_OK') {
-            throw 'Copilot CLI was not started.'
-        }
+        else {
+            $encrypted = Protect-DevBoxToken -PublicKeyXml $publicKey -Token $github.Token
+            $startCommand = ConvertTo-DevBoxCommand -ScriptText (Get-DevBoxScriptText -Contents $contents -Key 'Start') -Name 'start' `
+                -Arguments (Get-DevBoxStartArgument -Plan $Plan -Files $files -RunId $runId -EncryptedToken $encrypted)
+            Write-Information 'Starting Copilot CLI on the box.'
+            $launched = $true
+            $start = (Invoke-DevBoxTaskGroup -Context $context -Name "akadevmon-$runId-start" `
+                    -Tasks @([pscustomobject]@{ displayName = 'start'; command = $startCommand }))['start']
+            if (@($start) -ccontains 'NO_USER_SESSION') {
+                $launched = $false
+                $result.status = 'NoUserSession'
+                $result.message = "Dev Box $($Plan.devBox.name) has no signed-in user session. Connect to it once, disconnect without signing out, then run the same apply command again."
+                return [pscustomobject] $result
+            }
+            if (@($start) -cnotcontains 'LAUNCH_OK') {
+                throw 'Copilot CLI was not started.'
+            }
 
-        $statusScript = Get-DevBoxScriptText -Contents $contents -Key 'Status'
-        $statusCommand = ConvertTo-DevBoxCommand -ScriptText $statusScript -Name 'status' -Arguments ([ordered]@{ RunId = $runId })
-        $maxPolls = [int] [Math]::Ceiling(($Plan.timeouts.runMinutes + 15) * 60 / $Plan.timeouts.pollSeconds)
-        $state = 'running'
-        $failures = 0
-        for ($poll = 1; $poll -le $maxPolls; $poll++) {
-            Wait-DevBoxInterval -Seconds $Plan.timeouts.pollSeconds
-            try {
-                $lines = (Invoke-DevBoxTaskGroup -Context $context -Name "akadevmon-$runId-status-$poll" `
-                        -Tasks @([pscustomobject]@{ displayName = 'status'; command = $statusCommand }))['status']
-                $failures = 0
-            }
-            catch {
-                $failures++
-                if ($failures -ge 3) {
-                    throw
+            $statusScript = Get-DevBoxScriptText -Contents $contents -Key 'Status'
+            $statusCommand = ConvertTo-DevBoxCommand -ScriptText $statusScript -Name 'status' -Arguments ([ordered]@{ RunId = $runId })
+            $maxPolls = [int] [Math]::Ceiling(($Plan.timeouts.runMinutes + 15) * 60 / $Plan.timeouts.pollSeconds)
+            $state = 'running'
+            $failures = 0
+            for ($poll = 1; $poll -le $maxPolls; $poll++) {
+                Wait-DevBoxInterval -Seconds $Plan.timeouts.pollSeconds
+                try {
+                    $lines = (Invoke-DevBoxTaskGroup -Context $context -Name "akadevmon-$runId-status-$poll" `
+                            -Tasks @([pscustomobject]@{ displayName = 'status'; command = $statusCommand }))['status']
+                    $failures = 0
                 }
-                Write-Information "Status check $poll failed: $(Hide-RuntimeSecret $_.Exception.Message)"
-                continue
+                catch {
+                    $failures++
+                    if ($failures -ge 3) {
+                        throw
+                    }
+                    Write-Information "Status check $poll failed: $(Hide-RuntimeSecret $_.Exception.Message)"
+                    continue
+                }
+                $state = [string] (Get-DevBoxOutputValue -Lines $lines -Key 'RUN_STATE')
+                Write-Information "Run state: $state (task $(Get-DevBoxOutputValue -Lines $lines -Key 'TASK_STATE'), Visual Studio attempts $(Get-DevBoxOutputValue -Lines $lines -Key 'VS_ATTEMPTS'))."
+                if ($state -in @('finished', 'stopped', 'missing')) {
+                    break
+                }
             }
-            $state = [string] (Get-DevBoxOutputValue -Lines $lines -Key 'RUN_STATE')
-            Write-Information "Run state: $state (task $(Get-DevBoxOutputValue -Lines $lines -Key 'TASK_STATE'), Visual Studio attempts $(Get-DevBoxOutputValue -Lines $lines -Key 'VS_ATTEMPTS'))."
-            if ($state -in @('finished', 'stopped', 'missing')) {
-                break
-            }
+            $result.timedOut = $state -notin @('finished', 'stopped', 'missing')
         }
-        $result.timedOut = $state -notin @('finished', 'stopped', 'missing')
 
         Write-Information 'Collecting the evidence on the box.'
         $completeCommand = ConvertTo-DevBoxCommand -ScriptText (Get-DevBoxScriptText -Contents $contents -Key 'Complete') -Name 'complete' `
@@ -3802,9 +4554,11 @@ function Invoke-DevBoxRunPlan {
         $result.evidenceZip = $zipPath
         $result.evidenceSha256 = $zipSha
         $result.evidenceDirectory = $extracted
+        [System.IO.File]::WriteAllText((Join-Path $runDirectory 'host-facts.json'), ([pscustomobject] $hostFacts | ConvertTo-Json -Depth 6),
+            (New-Object System.Text.UTF8Encoding($false)))
 
         Write-Information 'Verifying the evidence.'
-        $result.checks = @(Test-DevBoxEvidence -Plan $Plan -EvidenceDirectory $extracted -RunId $runId)
+        $result.checks = @(Test-DevBoxEvidence -Plan $Plan -EvidenceDirectory $extracted -RunId $runId -HostFacts ([pscustomobject] $hostFacts))
         $failed = @($result.checks | Where-Object { -not $_.passed })
         $result.status = if ($failed.Count -eq 0) { 'Passed' } else { 'Failed' }
         $result.message = if ($failed.Count -eq 0) { 'All checks passed.' } else { "Failed checks: $(@($failed | ForEach-Object name) -join ', ')." }
@@ -3856,6 +4610,7 @@ Export-ModuleMember -Function @(
     'Invoke-VmTestRunPlan',
     'Assert-DevBoxConfig',
     'Resolve-DevBoxVisualStudioTarget',
+    'Resolve-DevBoxDotnetSdk',
     'New-DevBoxPlan',
     'Invoke-DevBoxPreflight',
     'Invoke-DevBoxRunPlan'

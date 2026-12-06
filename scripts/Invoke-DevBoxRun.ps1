@@ -36,7 +36,9 @@ if (-not $Offline) {
 # 'latest' is resolved to the channel's current build on every run, so a new
 # build changes the plan hash and requires a new approval.
 $visualStudioTarget = Resolve-DevBoxVisualStudioTarget -Config $config -Offline:$Offline
-$generatedPlan = New-DevBoxPlan -Config $config -VisualStudioTarget $visualStudioTarget
+# The same holds for .NET SDKs given as 'latest'; offline plans need a pinned version and SHA-512.
+$dotnetSdks = Resolve-DevBoxDotnetSdk -Config $config -Offline:$Offline
+$generatedPlan = New-DevBoxPlan -Config $config -VisualStudioTarget $visualStudioTarget -DotnetSdks $dotnetSdks
 
 if ($Apply) {
     $progress = if ($OutputFormat -eq 'Text') { 'Continue' } else { 'SilentlyContinue' }
@@ -70,7 +72,13 @@ foreach ($warning in $generatedPlan.warnings) {
     Write-Warning $warning
 }
 Write-Output ''
-Write-Output "Copilot CLI: $($generatedPlan.copilotCli.version) (SHA-256 $($generatedPlan.copilotCli.sha256))"
+Write-Output "Mode: $(if ($generatedPlan.mode -ceq 'system') { 'System-only (no user session)' } else { 'user session with Copilot CLI' })"
+if ($generatedPlan.copilotCli) {
+    Write-Output "Copilot CLI: $($generatedPlan.copilotCli.version) (SHA-256 $($generatedPlan.copilotCli.sha256))"
+}
+else {
+    Write-Output 'Copilot CLI: not used'
+}
 $visualStudio = $generatedPlan.visualStudio
 if ($visualStudio) {
     $resolved = if ($visualStudio.minimumVersionSource -ceq 'latest') { "latest $($visualStudio.channel) build, drop $($visualStudio.dropId)" } else { 'pinned' }
@@ -80,8 +88,21 @@ if ($visualStudio) {
 else {
     Write-Output 'Visual Studio: not part of this run'
 }
-Write-Output "Playwright: headed Edge smoke test of $($generatedPlan.playwright.smokeUrl)"
-Write-Output "Handoff SHA-256: $($generatedPlan.handoffSha256)"
+$playwright = $generatedPlan.playwright
+$browser = if ($playwright.browser -ceq 'chromium') { "Playwright's bundled Chromium" } else { 'Edge' }
+Write-Output "Playwright: $(if ($playwright.headless) { 'headless' } else { 'headed' }) $browser smoke test of $($playwright.smokeUrl)"
+Write-Output "NuGet sources: $(@($playwright.nugetSources) -join ', ')"
+foreach ($sdk in @($generatedPlan.dotnetSdks)) {
+    Write-Output ".NET SDK: $($sdk.version) ($($sdk.requested) in channel $($sdk.channel); SHA-512 $($sdk.sha512))"
+}
+$windows = $generatedPlan.windows
+if ($windows) {
+    $zone = if ($windows.timeZone) { $windows.timeZone } else { 'unchanged' }
+    Write-Output "Windows: display language $($windows.displayLanguage), formats $($windows.regionalFormat), system locale $($windows.systemLocale), time zone $zone"
+}
+if ($generatedPlan.handoffSha256) {
+    Write-Output "Handoff SHA-256: $($generatedPlan.handoffSha256)"
+}
 Write-Output ''
 $number = 0
 foreach ($step in $generatedPlan.steps) {

@@ -30,6 +30,9 @@ function Read-SharedLines([string] $Path) {
 }
 
 try {
+    # As SYSTEM the installer cannot sign in to vsdrop (it tries IMDS, which fails on
+    # Dev Box), exits 1603 and leaves the instance incomplete and not launchable.
+    if ([Security.Principal.WindowsIdentity]::GetCurrent().IsSystem) { throw 'The Visual Studio Installer must never run as SYSTEM on Dev Box.' }
     Remove-Item -LiteralPath $resultPath -Force -ErrorAction SilentlyContinue
     $state = Get-Content -LiteralPath "$base\state\current-run.json" -Raw | ConvertFrom-Json
     if (-not $channels.ContainsKey([string] $state.channel)) { throw 'The current run does not install Visual Studio.' }

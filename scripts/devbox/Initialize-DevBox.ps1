@@ -2,9 +2,12 @@
 # Prepares the box for an unattended on-box Copilot run: folders and ACLs, the
 # pinned Copilot CLI, a fresh RSA key for the token, and the constrained
 # elevated Visual Studio helper task. Safe to run again.
+# Mode System (System-only runs) prepares only the folders and ACLs; it needs no
+# user session and installs nothing.
 param(
-    [Parameter(Mandatory = $true)][string] $CliVersion,
-    [Parameter(Mandatory = $true)][string] $CliSha256
+    [string] $Mode = 'User',
+    [string] $CliVersion = '',
+    [string] $CliSha256 = ''
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -12,8 +15,14 @@ $base = 'C:\ProgramData\akadevmon'
 $helperTask = 'akadevmon-vs-elevated'
 $copilotTask = 'akadevmon-copilot'
 
-if ($CliVersion -cnotmatch '^\d{1,4}\.\d{1,4}\.\d{1,6}$') { throw 'CliVersion is not a version number.' }
-if ($CliSha256 -cnotmatch '^[0-9a-f]{64}$') { throw 'CliSha256 is not a SHA-256.' }
+if (@('User', 'System') -cnotcontains $Mode) { throw 'Mode must be User or System.' }
+if ($Mode -ceq 'User') {
+    if ($CliVersion -cnotmatch '^\d{1,4}\.\d{1,4}\.\d{1,6}$') { throw 'CliVersion is not a version number.' }
+    if ($CliSha256 -cnotmatch '^[0-9a-f]{64}$') { throw 'CliSha256 is not a SHA-256.' }
+}
+elseif ($CliVersion -or $CliSha256) {
+    throw 'System mode does not install Copilot CLI.'
+}
 
 function Invoke-NativeTool([string] $FilePath, [string[]] $ArgumentList) {
     $previous = $ErrorActionPreference
@@ -61,6 +70,10 @@ foreach ($private in @('state', 'verify')) {
 }
 Remove-Item -LiteralPath "$base\keys\run.key", "$base\keys\run.pub.xml" -Force -ErrorAction SilentlyContinue
 'FOLDERS_OK'
+if ($Mode -ceq 'System') {
+    'SYSTEM_OK'
+    return
+}
 
 $user = Get-InteractiveUser
 if (-not $user) {

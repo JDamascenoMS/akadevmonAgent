@@ -1,10 +1,25 @@
-// Headed Playwright smoke test for an unattended Dev Box run.
+// Playwright smoke test for an unattended Dev Box run.
 // Usage: AkadevmonSmoke <outDir> <https url>
+//        AkadevmonSmoke install <browser>   (Playwright's own installer)
+// AKADEVMON_CHANNEL: msedge (default, the box's Edge; needs a user session) or
+// chromium (Playwright's bundled Chromium; also works as SYSTEM).
+// AKADEVMON_HEADLESS=1 runs headless; otherwise the browser is headed.
 // Writes pw-page.png, pw-video.webm, pw-trace.zip and pw-result.json to outDir.
 using System.Diagnostics;
 using System.Text.Json;
 using Microsoft.Playwright;
 
+if (args.Length > 0 && args[0] == "install")
+{
+    return Microsoft.Playwright.Program.Main(args);
+}
+var browserName = Environment.GetEnvironmentVariable("AKADEVMON_CHANNEL") ?? "msedge";
+if (browserName != "msedge" && browserName != "chromium")
+{
+    Console.Error.WriteLine("AKADEVMON_CHANNEL must be msedge or chromium.");
+    return 2;
+}
+var headless = Environment.GetEnvironmentVariable("AKADEVMON_HEADLESS") == "1";
 if (args.Length != 2)
 {
     Console.Error.WriteLine("usage: AkadevmonSmoke <outDir> <https url>");
@@ -24,22 +39,26 @@ var watch = Stopwatch.StartNew();
 var result = new Dictionary<string, object?>
 {
     ["url"] = url,
-    ["headed"] = true,
-    ["channel"] = "msedge",
+    ["headed"] = !headless,
+    ["browser"] = browserName,
+    ["channel"] = browserName == "msedge" ? "msedge" : null,
+    ["user"] = Environment.UserName,
 };
 var exitCode = 1;
 var videoDir = Path.Combine(outDir, "video-tmp");
 
 try
 {
-    // Video recording needs Playwright's ffmpeg; Edge itself comes from the box.
+    // Video recording needs Playwright's ffmpeg. Edge comes from the box; Chromium
+    // must have been installed with "AkadevmonSmoke install chromium".
     result["ffmpegInstallExitCode"] = Microsoft.Playwright.Program.Main(new[] { "install", "ffmpeg" });
 
     using var playwright = await Playwright.CreateAsync();
     await using var browser = await playwright.Chromium.LaunchAsync(new BrowserTypeLaunchOptions
     {
-        Channel = "msedge",
-        Headless = false,
+        // Edge exits with code 1002 when started as SYSTEM; use chromium there.
+        Channel = browserName == "msedge" ? "msedge" : null,
+        Headless = headless,
     });
     result["browserVersion"] = browser.Version;
 

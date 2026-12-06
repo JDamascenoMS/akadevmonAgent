@@ -9,9 +9,62 @@
     "target",
     "tenantId",
     "devCenter",
-    "devBox",
-    "copilotCli"
+    "devBox"
   ],
+  "if": {
+    "properties": {
+      "playwright": {
+        "properties": {
+          "browser": {
+            "const": "chromium"
+          }
+        },
+        "required": [
+          "browser"
+        ]
+      }
+    },
+    "required": [
+      "playwright"
+    ]
+  },
+  "then": {
+    "description": "System-only run: no user session, Copilot CLI or Visual Studio.",
+    "not": {
+      "anyOf": [
+        {
+          "required": [
+            "copilotCli"
+          ]
+        },
+        {
+          "required": [
+            "visualStudio"
+          ]
+        }
+      ]
+    }
+  },
+  "else": {
+    "description": "Run in the signed-in user's session through Copilot CLI.",
+    "required": [
+      "copilotCli"
+    ],
+    "not": {
+      "required": [
+        "windows"
+      ]
+    },
+    "properties": {
+      "playwright": {
+        "properties": {
+          "headless": {
+            "const": false
+          }
+        }
+      }
+    }
+  },
   "properties": {
     "$schema": {
       "type": "string"
@@ -180,6 +233,92 @@
           "type": "string",
           "pattern": "^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~%/?=&+-]*)?$",
           "default": "https://playwright.dev"
+        },
+        "browser": {
+          "enum": [
+            "msedge",
+            "chromium"
+          ],
+          "default": "msedge",
+          "description": "msedge: the box's Edge, run by Copilot CLI in the signed-in user's session. chromium: Playwright's bundled Chromium, run as SYSTEM with no user session, Copilot CLI or Visual Studio (Edge exits with code 1002 as SYSTEM)."
+        },
+        "headless": {
+          "type": "boolean",
+          "default": false,
+          "description": "Run Chromium headless. Only with browser chromium; msedge runs are always headed."
+        },
+        "nugetSources": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 5,
+          "uniqueItems": true,
+          "description": "Package sources written to the smoke project's nuget.config (which clears all others).",
+          "items": {
+            "type": "string",
+            "pattern": "^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~%/+-]*)?$"
+          },
+          "default": [
+            "https://packagefeedproxy.microsoft.io/nuget/v3/index.json"
+          ]
+        }
+      }
+    },
+    "dotnetSdks": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 3,
+      "description": ".NET SDKs installed as SYSTEM before the run, from builds.dotnet.microsoft.com and checked against the SHA-512 in the release metadata. The first one is pinned for the smoke build with global.json.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "channel",
+          "version"
+        ],
+        "properties": {
+          "channel": {
+            "type": "string",
+            "pattern": "^\\d{1,2}\\.\\d$"
+          },
+          "version": {
+            "type": "string",
+            "description": "'latest' resolves the channel's latest SDK on the host at plan time (online only); otherwise a pinned SDK version in the channel.",
+            "pattern": "^(latest|\\d{1,2}\\.\\d\\.\\d{3})$"
+          },
+          "sha512": {
+            "type": "string",
+            "description": "SHA-512 of dotnet-sdk-<version>-win-x64.exe. Optional for a pinned version; required to plan offline. Online plans check it against the release metadata.",
+            "pattern": "^[0-9a-f]{128}$"
+          }
+        }
+      }
+    },
+    "windows": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "System-only runs: install a language pack and set the machine, welcome screen and new-user language, formats and time zone, then restart the box. Existing user profiles keep their settings.",
+      "required": [
+        "displayLanguage"
+      ],
+      "properties": {
+        "displayLanguage": {
+          "type": "string",
+          "pattern": "^[a-z]{2,3}-[A-Z]{2}$"
+        },
+        "regionalFormat": {
+          "type": "string",
+          "description": "Defaults to displayLanguage.",
+          "pattern": "^[a-z]{2,3}-[A-Z]{2}$"
+        },
+        "systemLocale": {
+          "type": "string",
+          "description": "Language for non-Unicode programs. Defaults to displayLanguage.",
+          "pattern": "^[a-z]{2,3}-[A-Z]{2}$"
+        },
+        "timeZone": {
+          "type": "string",
+          "description": "Windows time zone ID, for example 'Tokyo Standard Time'. Unchanged when omitted.",
+          "pattern": "^[A-Za-z0-9 .+-]{1,64}$"
         }
       }
     },

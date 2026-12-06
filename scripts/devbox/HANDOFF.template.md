@@ -11,7 +11,7 @@ You are GitHub Copilot CLI. The akadevmon host started you **unattended** with `
 
 - **Secrets:** `COPILOT_GITHUB_TOKEN` may be in your environment. Never print, save or pass it to anything. Never print or save tokens, cookies, auth headers or SAS URLs; redact them in anything you copy.
 - **Never:** use UAC or any elevation other than the helper below; disable security features or policies; reboot; change system settings.
-- **Write only to:** `$RUN`, `%TEMP%`, `%LOCALAPPDATA%\ms-playwright`, the NuGet caches, and `C:\ProgramData\akadevmon\requests\vs-request.json`. Do not modify `HANDOFF.md`, `prompt.txt` or the files under `$RUN\smoke`.
+- **Write only to:** `$RUN`, `%TEMP%`, `%LOCALAPPDATA%\ms-playwright`, the NuGet caches, and `C:\ProgramData\akadevmon\requests\vs-request.json`. Do not modify `HANDOFF.md`, `prompt.txt`, `global.json` or the files under `$RUN\smoke`.
 - **No workarounds:** do not try other installers, channels, editions, feeds or packages than the ones named here, and do not investigate installer authentication. If something fails, record it and move on.
 - **Time budget:** finish within {{RUN_MINUTES}} minutes. The host stops the run after that.
 - **Shell:** prefer `pwsh`; fall back to Windows PowerShell.

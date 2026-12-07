@@ -17,8 +17,13 @@ if ($Language -cnotmatch '^[a-z]{2,3}-[A-Z]{2}$') { throw 'Language is not a lan
 if (@('start', 'status') -cnotcontains $Action) { throw 'Action must be start or status.' }
 Import-Module LanguagePackManagement
 
+function Get-InstalledLanguageList {
+    # As SYSTEM, Get-InstalledLanguage writes its whole list as one object; unroll it.
+    Get-InstalledLanguage | ForEach-Object { $_ }
+}
+
 function Test-LanguageInstalled {
-    foreach ($installed in @(Get-InstalledLanguage)) {
+    foreach ($installed in @(Get-InstalledLanguageList)) {
         if ([string] $installed.LanguageId -ceq $Language -and @('', 'None') -notcontains [string] $installed.LanguagePacks) { return $true }
     }
     return $false
@@ -48,7 +53,14 @@ if ($Action -ceq 'status') {
         'LANG_STATE=running'
         return
     }
-    if ($logState -ceq 'done' -and (Test-LanguageInstalled)) { 'LANG_STATE=done' }
+    if ($logState -ceq 'done') {
+        if (Test-LanguageInstalled) { 'LANG_STATE=done' }
+        else {
+            $found = @(Get-InstalledLanguageList | ForEach-Object { "$($_.LanguageId) ($($_.LanguagePacks))" }) -join ', '
+            "NOTE:Install-Language finished, but the $Language language pack is not installed. Installed: $found"
+            'LANG_STATE=failed'
+        }
+    }
     elseif ($logState -ceq 'failed') { 'LANG_STATE=failed' }
     else { 'LANG_STATE=interrupted' }
     if ($task) { Unregister-ScheduledTask -TaskName $taskName -Confirm:$false }

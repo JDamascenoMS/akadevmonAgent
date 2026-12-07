@@ -42,9 +42,14 @@ function Get-LocaleName([string] $KeyPath) {
     return ''
 }
 
+function Get-InstalledLanguageId {
+    # As SYSTEM, Get-InstalledLanguage writes its whole list as one object; unroll it.
+    Get-InstalledLanguage | ForEach-Object { $_ } | ForEach-Object { [string] $_.LanguageId }
+}
+
 if ($Mode -ceq 'apply') {
-    $installed = @(Get-InstalledLanguage | ForEach-Object { [string] $_.LanguageId })
-    if ($installed -cnotcontains $DisplayLanguage) { throw "Language $DisplayLanguage is not installed." }
+    $installed = @(Get-InstalledLanguageId)
+    if ($installed -cnotcontains $DisplayLanguage) { throw "Language $DisplayLanguage is not installed. Installed: $($installed -join ', ')" }
     Set-WinSystemLocale -SystemLocale $SystemLocale
     Set-SystemPreferredUILanguage -Language $DisplayLanguage
     if ($timeZone) { Set-TimeZone -Id $timeZone }

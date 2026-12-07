@@ -1967,6 +1967,18 @@ Describe 'Dev Box System-only runs' {
 }
 
 Describe 'Dev Box scripts' {
+    BeforeAll {
+        function New-TestInstalledLanguageMock {
+            param([Parameter(Mandatory)][string[]] $Language)
+            # As SYSTEM on a Dev Box, Get-InstalledLanguage writes one List object instead of its items.
+            $items = ($Language | ForEach-Object {
+                    $id, $packs = $_ -split '='
+                    "`$list.Add([pscustomobject] @{ LanguageId = '$id'; LanguagePacks = '$packs' })"
+                }) -join '; '
+            "function Get-InstalledLanguage { `$list = New-Object 'Collections.Generic.List[object]'; $items; Write-Output -NoEnumerate `$list }"
+        }
+    }
+
     It 'parse with the Windows PowerShell 5.1 parser' -Skip:(-not $IsWindows) {
         $paths = @(Get-ChildItem -LiteralPath (Join-Path $script:root 'scripts\devbox') -Filter '*.ps1' | ForEach-Object FullName)
         $paths.Count | Should -Be 12
@@ -2007,5 +2019,38 @@ Describe 'Dev Box scripts' {
         $systemReturn | Should -BeGreaterThan 0
         $systemReturn | Should -BeLessThan $initialize.IndexOf('Register-ScheduledTask', [StringComparison]::Ordinal)
         $systemReturn | Should -BeLessThan $initialize.IndexOf('Invoke-WebRequest', [StringComparison]::Ordinal)
+    }
+
+    It 'report the language pack <Expected> when <Case>' -Skip:(-not $IsWindows) -TestCases @(
+        @{ Case = 'it is in the list Get-InstalledLanguage returns'; Languages = @('en-US=LpCab', 'ja-JP=LpCab', 'und-Jpan=None'); Expected = 'done'; Note = $null }
+        @{ Case = 'the install finished but it has no language pack'; Languages = @('en-US=LpCab', 'ja-JP=None'); Expected = 'failed'; Note = 'NOTE:Install-Language finished, but the ja-JP language pack is not installed. Installed: en-US (LpCab), ja-JP (None)' }
+    ) {
+        $path = Join-Path $script:root 'scripts\devbox\Install-DevBoxLanguage.ps1'
+        $command = @(
+            "`$script = [scriptblock]::Create([IO.File]::ReadAllText('$path'))"
+            'function Import-Module {}'
+            'function Get-ScheduledTask { [CmdletBinding()] param($TaskName) }'
+            "foreach (`$name in 'Register-ScheduledTask', 'Start-ScheduledTask', 'Unregister-ScheduledTask', 'Remove-Item', 'New-Item') { Set-Item -Path `"function:`$name`" -Value { throw 'unexpected change' } }"
+            'function Test-Path { [CmdletBinding()] param($LiteralPath) $true }'
+            "function Get-Content { [CmdletBinding()] param(`$LiteralPath, `$Tail) 'T1 START ja-JP'; 'T2 DONE' }"
+            (New-TestInstalledLanguageMock -Language $Languages)
+            '& $script -Language ja-JP -Action status'
+        ) -join [Environment]::NewLine
+        $expected = @('NOTE:T1 START ja-JP', 'NOTE:T2 DONE') + @($Note | Where-Object { $_ }) + @("LANG_STATE=$Expected")
+        $result = Invoke-TestWindowsPowerShell -Command $command
+        $result.Lines | Should -Be $expected
+        $result.ExitCode | Should -Be 0
+    }
+
+    It 'find the installed languages for the locale settings when Get-InstalledLanguage returns one list' -Skip:(-not $IsWindows) {
+        $path = Join-Path $script:root 'scripts\devbox\Set-DevBoxLocale.ps1'
+        $ast = [Management.Automation.Language.Parser]::ParseFile($path, [ref] $null, [ref] $null)
+        $function = $ast.Find({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq 'Get-InstalledLanguageId' }, $true)
+        $command = @(
+            (New-TestInstalledLanguageMock -Language @('en-US=LpCab', 'ja-JP=LpCab', 'und-Jpan=None'))
+            $function.Extent.Text
+            "@(Get-InstalledLanguageId) -join '|'"
+        ) -join [Environment]::NewLine
+        (Invoke-TestWindowsPowerShell -Command $command).Lines | Should -Be @('en-US|ja-JP|und-Jpan')
     }
 }

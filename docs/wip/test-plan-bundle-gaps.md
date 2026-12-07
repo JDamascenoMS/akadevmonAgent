@@ -112,6 +112,39 @@ $vs = 'C:\Program Files\Microsoft Visual Studio\18\Enterprise'
 .\Invoke-DcProbe.ps1 -Name pubvs-use -ScriptPath .\w0-pubvs-use.ps1 -Replace @{ '__PATH__' = $vs }
 ```
 
+### Hot reload trial: `dotnet watch` as SYSTEM on `akadevmon-spike-02` (2026-12-07)
+
+**Result: Pass.** As SYSTEM, with nobody signed in, `dotnet watch` (SDK 10.0.404) hot-reloaded a source edit into a running ASP.NET Core app. The page changed from `HR_V1` to `HR_V2` 1 s after the edit. The app process (PID and start time) stayed the same, and there was no rebuild or restart. Neither VS instance was touched.
+
+| Item | Result | Evidence |
+|---|---|---|
+| Scope | **`dotnet watch` only.** Hot reload from the VS IDE needs `devenv` in a user session, so it can't run unattended and wasn't tested. | |
+| App | A minimal `net10.0` web app (`Microsoft.NET.Sdk.Web`). `global.json` pins 10.0.404 with `rollForward: disable`. `nuget.config` has `<clear/>` plus the feed proxy only. `GET /` returns `"{Marker.Value()} pid={ProcessId} started={utc}"`, where `Marker.cs` is `static class Marker { public static string Value() => "HR_V1"; }`. | `probe\hotreload\app` |
+| Start | A detached SYSTEM scheduled task, `akadevmon-probe-hotreload`, started from one customization group (`akadevmon-hr-start-223401`, 60 s, no nudge). It runs `dotnet watch --non-interactive --no-launch-profile`, with `DOTNET_CLI_UI_LANGUAGE=en`, `DOTNET_WATCH_SUPPRESS_EMOJIS=1`, `DOTNET_WATCH_SUPPRESS_LAUNCH_BROWSER=1` and `ASPNETCORE_URLS=http://127.0.0.1:5199`. Stdout and stderr go to files. The machine culture stays ja-JP; only the CLI messages are English. | `log.txt` |
+| Before | Ready in **13.5 s**: restore (97 ms, feed proxy) plus build (6.2 s) plus start. The page showed `HR_V1 pid=10732 started=…01:34:35.50Z`. The process tree was `dotnet.exe 11436` (watch) → `dotnet.exe 3804` → `dotnet.exe 11176` → `hr.exe 10732` (the app). | `log.txt` |
+| Edit | `Marker.cs` was changed to `HR_V2` at 01:34:39.684Z, with nothing restarted. | `log.txt` |
+| After | **`HR_V2` 1 s later, from the same PID 10732, with the same `started` and the same OS process start time.** Watch stderr showed `File updated: .\Marker.cs` and **`C# and Razor changes applied in 866ms.`** There were no restart, build, rude-edit or "Unable to apply" lines. | `log.txt`, `watch.err.txt` |
+| Screenshots | Optional, and both taken. Bundled Chromium (`chromium-1255`, installed as SYSTEM by run 2 under the system profile's `ms-playwright`) ran headless as SYSTEM. `v1.png` shows `HR_V1 pid=10732 …` and `v2.png` shows `HR_V2 pid=10732 …`, with the same start time. Each is about 4.8 KB, and each took 1–3 s. | `probe\hotreload\v1.png`, `v2.png` |
+| Cleanup | `taskkill /T /F` on the watch PID ended all 4 processes. Afterwards nothing in the tree was alive, port 5199 wasn't listening, and no `dotnet`, `VBCSCompiler`, `MSBuild` or `hr` process was left. A later check confirmed it: the task was `Ready` with last result 0, and there was no `hr.exe`, nothing on 5199, no `explorer.exe`, and no user logon. | `akadevmon-hr-status-223633`, `akadevmon-hr-fetch-223738` |
+| Times | Ready 13.5 s, reload 1 s, task total **26 s**. The host dry run had the same result (ready 10.9 s, reload 1.6 s). | |
+| Harness | **`dotnet watch` writes its own messages to stderr**, not stdout (stdout carries the build and app logs). The success line for 10.0.404 is `changes applied in Nms`, not "Hot reload succeeded". A fix in `Invoke-DcProbe.ps1`: under Windows PowerShell 5.1 with `$ErrorActionPreference = 'Stop'`, the `2>$null` on the `show-logs` call still turned az's `No Content` stderr into a terminating error, so the first status poll died instead of retrying. The polling calls now run through `Invoke-AzQuiet`, which uses `Continue`. | |
+
+**Verdict:** a hot reload test kind is feasible for the bundle, unattended and as SYSTEM. For the product:
+- Judge it by behavior: the marker changes, the PID and start time stay the same, and there's no restart. The log text varies by SDK version, so use it only as supporting evidence.
+- Use `--non-interactive`, set `DOTNET_CLI_UI_LANGUAGE=en` on localized boxes, read stderr for watch messages, and bind to loopback.
+- Run it in a detached task and kill the whole tree (`taskkill /T`), then check that the port is free and nothing is left over.
+- Only a method-body edit was tested. Rude edits weren't tried; per the `dotnet watch` docs, `--non-interactive` restarts the app on a rude edit, so a test must treat a PID change as "restarted", not "reloaded". Razor and CSS edits weren't tried either.
+- IDE hot reload in VS remains a user-session test.
+
+To rerun it from the same kind of host folder:
+
+```powershell
+.\New-DetachedProbe.ps1 -Name hotreload -InnerPath .\w0-hotreload.inner.ps1 -OutPath .\gen-hotreload.ps1 -Replace @{
+  '__SDK__' = '10.0.404'; '__PORT__' = '5199'; '__FEED__' = 'https://packagefeedproxy.microsoft.io/nuget/v3/index.json' }
+.\Invoke-DcProbe.ps1 -Name hr-start -ScriptPath .\gen-hotreload.ps1
+.\Invoke-DcProbe.ps1 -Name hr-status -ScriptPath .\w0-jobstatus.ps1 -Replace @{ '__NAMES__' = 'hotreload'; '__TAIL__' = '200' }   # until DONE
+```
+
 The text below still describes the original plan on `akadevmon-spike-01`.
 
 ### 0.1 Resume from hibernation, then a full product run

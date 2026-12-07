@@ -20,6 +20,12 @@ $az = if ($Az) { $Az } else {
 }
 if (-not $az) { throw 'az.cmd not found; pass -Az.' }
 $dc = @('--endpoint', $Endpoint, '--project', $Project, '--dev-box-name', $DevBox, '--user-id', 'me')
+function Invoke-AzQuiet([scriptblock]$Call) {
+  # Windows PowerShell 5.1 turns native stderr into a terminating error under 'Stop', even with 2>$null
+  # (show-logs answers "No Content" until the logs exist), so polling calls run with 'Continue'.
+  $ErrorActionPreference = 'Continue'
+  & $Call
+}
 
 $script = Get-Content $ScriptPath -Raw
 foreach ($k in $Replace.Keys) { $script = $script.Replace($k, [string]$Replace[$k]) }
@@ -45,7 +51,9 @@ $deadline = (Get-Date).AddSeconds($TimeoutSec)
 $nudges = @(); $stuck = 0
 do {
   Start-Sleep 15
-  $g = & $az devcenter dev customization-group show @dc --name $group -o json --only-show-errors 2>$null | ConvertFrom-Json
+  $raw = Invoke-AzQuiet { & $az devcenter dev customization-group show @dc --name $group -o json --only-show-errors 2>$null | Out-String }
+  if ($raw -notmatch '\S') { continue }
+  $g = $raw | ConvertFrom-Json
   if ($g.status -like 'WaitingFor*') { throw "customization group $group is $($g.status)" }
   if ($g.status -ne 'NotStarted') { $stuck = 0; continue }
   $stuck += 15
@@ -64,7 +72,7 @@ do {
 
 $lines = @()
 for ($try = 1; $try -le 18; $try++) {
-  $raw = & $az devcenter dev customization-task show-logs @dc --customization-group-name $group --customization-task-id $g.tasks[0].id --only-show-errors 2>$null | Out-String
+  $raw = Invoke-AzQuiet { & $az devcenter dev customization-task show-logs @dc --customization-group-name $group --customization-task-id $g.tasks[0].id --only-show-errors 2>$null | Out-String }
   $i = $raw.IndexOf('"[')
   if ($i -ge 0) {
     $text = $raw.Substring($i).Trim() | ConvertFrom-Json

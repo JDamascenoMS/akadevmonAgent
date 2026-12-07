@@ -265,6 +265,7 @@ These are the Dev Box product gaps found on spike-02 (evidence in `test-plan-bun
   - Leftovers:
     - `C:\ProgramData\akadevmon\probe\locmachine-orig.json` and the run 2 files under `C:\ProgramData\akadevmon`.
     - From trial 1a: `probe\pubvs\` (bootstrapper, `log.txt`, `dd-logs.zip`), `probe\pubvs-use\`, and the SYSTEM scheduled task `akadevmon-probe-pubvs` (no trigger).
+    - From the hot reload trial: `probe\hotreload\` (the app, `log.txt`, the watch logs, `v1.png`, `v2.png`) and the SYSTEM scheduled task `akadevmon-probe-hotreload` (no trigger, `Ready`). No process from it is still running.
   - **Billing:** the pool has `stopOnNoConnect` disabled, so the box runs until the scheduled stop (2026-12-08 06:00Z). Hibernate it when you're done: `az devcenter dev dev-box hibernate`.
   - The quota is full (4 boxes). **Never delete a box without asking.**
 - `akadevmon-spike-01` was deleted.
@@ -283,13 +284,15 @@ These are the Dev Box product gaps found on spike-02 (evidence in `test-plan-bun
 - **`vswhere -format json | ConvertFrom-Json`** has the same problem under 5.1: the instances arrive as one merged object. Unroll the array the same way.
 - **Public VS 18** is `aka.ms/vs/18/stable` (`VisualStudio.18.Release`); `aka.ms/vs/18/release` doesn't exist. The bootstrapper's SHA-256 is the last segment of its download URL.
 - **A registered internal channel** (the image's IntPreview) makes any installer run try IMDS, then vsdrop, then log "UI is required" during its update check. For a public install this is non-fatal noise.
-- **`customization-task show-logs`** can return 204 No Content for a while after a group completes; retry it.
+- **`customization-task show-logs`** can return 204 No Content for a while after a group completes; retry it. Under Windows PowerShell 5.1 with `$ErrorActionPreference = 'Stop'`, az's stderr becomes a terminating error even with `2>$null`, so run polling calls with `Continue` (`Invoke-AzQuiet` in `Invoke-DcProbe.ps1`).
+- **`dotnet watch`** writes its own messages to **stderr**; stdout carries the build and app logs. With SDK 10.0.404 a hot reload logs `C# and Razor changes applied in Nms`, not "Hot reload succeeded". Judge a hot reload by behavior (same PID and start time, new output), not by the log text.
 - **Azure VM lead:** the VS installer tries a managed identity first. A VM managed identity with read access to the drop might allow an unattended internal install (Wave 3).
 
 ## Next steps
 
 1. ~~Finish the work in progress above, then fix and add the Pester tests (mocked az; no live calls).~~ Done; see "Code state". ~~Prove it with a live System-only run.~~ Run 2 passed; see "Live System-only run". Pushed (`origin/main` `424541f`).
 2. **VS without a sign-in.** ~~Trial 1a: public VS as SYSTEM~~ passed (see the Guard above). Internal VS (int.main) from an offline layout in Blob Storage (option A) waits for your decision on storage.
+   - ~~Hot reload as SYSTEM~~ passed (2026-12-07): `dotnet watch` reloaded an edit into the running app with the same PID in 1 s. See `test-plan-bundle-gaps.md`, "Hot reload trial". IDE hot reload in VS needs a user session.
 3. **Needs one connect to spike-02.**
    - First check that the first sign-in shows a Japanese UI.
    - Open the VS Installer and sign in there, then disconnect without signing out.
@@ -307,5 +310,5 @@ Run these from a host signed in to az. The scripts default to spike-02, `VSVendo
 - `Invoke-DcProbe.ps1 -Name <n> -ScriptPath <file> [-Replace @{...}] [-TimeoutSec N] [-MaxNudges N] [-Az <az.cmd>]` runs one script as a System customization task and returns `{Group, Status, Nudges, Lines}`. Print lines as `L00001: ...` to keep their order. It finds az on PATH, at user scope or at the MSI path. A group `NotStarted` for 3 min gets a nudge group (up to 2).
 - `New-DetachedProbe.ps1` wraps a long script in a detached SYSTEM scheduled task (for work longer than a task allows). Poll it with `w0-jobstatus.ps1` (`__NAMES__`, `__TAIL__`).
 - `Invoke-UserProbe.ps1` runs a script in the signed-in user's session through an interactive scheduled task. It needs a connected or disconnected user session.
-- `w0-*.ps1` are the individual probes: inventory, SDK, language, localization, the VS modify and its revert, Playwright as SYSTEM, and auto-logon diagnostics. The `w0-pubvs*` files are trial 1a: `.inner` is the detached install, `-status` takes the vswhere and log snapshot, and `-use` runs the build check.
+- `w0-*.ps1` are the individual probes: inventory, SDK, language, localization, the VS modify and its revert, Playwright as SYSTEM, and auto-logon diagnostics. The `w0-pubvs*` files are trial 1a: `.inner` is the detached install, `-status` takes the vswhere and log snapshot, and `-use` runs the build check. `w0-hotreload.inner.ps1` is the hot reload trial (a detached `dotnet watch` run; placeholders `__SDK__`, `__PORT__`, `__FEED__`).
 - `smoke-sys/` is the smoke project with the channel and headless switches and the feed-proxy `nuget.config`.

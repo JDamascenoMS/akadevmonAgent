@@ -232,7 +232,24 @@ A bundle `.md` that the user can plan and apply from PowerShell, outside Copilot
   - The command is 7,203 of the 7,500 allowed characters.
 - **Hot reload step** (`Invoke-DevBoxHotReloadStep`, `scripts/devbox/Invoke-DevBoxHotReload.ps1`): after the smoke test, in one task. It creates the app, runs `dotnet watch --non-interactive --no-launch-profile` on `127.0.0.1:<port>`, edits `HR_V1` → `HR_V2`, records the PID and start times before and after, then kills the tree, shuts the build servers down and checks the port. A failure runs the stop group.
 - **New checks:** `visual-studio-install`, `visual-studio-languages`, `visual-studio-others` (every other instance unchanged), `hot-reload` (marker, same PID, app start and process start, pinned SDK) and `hot-reload-cleanup`. `visual-studio` and `visual-studio-components` are shared with user-session runs; `visual-studio-manifest` is user-session only.
-- **Tests: skipped at the user's request.** The Pester tests for all of the above (bundle reader cases, the plan, the evidence pass and fail cases, apply with mocked `vs-start`/`vs-status`/`hotreload` groups, the box scripts) were written but never run, and are kept in `bundle-tests-unrun.patch`. To use them: `git apply docs/wip/bundle-tests-unrun.patch`, then run the suite (see "Test command and result") and fix what fails. The only test change committed is the Windows PowerShell 5.1 parser test, which now expects 14 box scripts.
+- **Tests: skipped at the user's request.** The Pester tests for all of the above (bundle reader cases, the plan, the evidence pass and fail cases, apply with mocked `vs-start`/`vs-status`/`hotreload` groups, the box scripts) were written but never run, and are kept in `bundle-tests-unrun.patch`. To use them: `git apply docs/wip/bundle-tests-unrun.patch`, then run the suite (see "Test command and result") and fix what fails. The only test change committed is the Windows PowerShell 5.1 parser test, which now expects 14 box scripts. If `git apply` complains about line endings after a checkout, add `--ignore-whitespace`.
+- **Live run (2026-12-07): Passed**, all 16 checks, 962 s, exactly as the README tells the user to run it (Plan, then Apply with the hash; stdin empty). Run `20261207-030931-4866`, plan hash `af1d821d…`, evidence in the session's `devbox-evidence` folder.
+
+  | Step (time since Apply started) | Took | Result |
+  |---|---|---|
+  | Language pack (58 s) | 58 s | Already installed |
+  | Localization apply (97 s) | 39 s | Applied; restart |
+  | Restart and read-back (544 s) | 447 s | Group `NotStarted` after boot: nudge n1 at 288 s, n2 at 496 s; no escalation restart. ja-JP and Tokyo for SYSTEM, the welcome screen and new users |
+  | Prepare (584 s) | 40 s | |
+  | .NET SDK (618 s) | 34 s | 10.0.404 `present` |
+  | Visual Studio (668 s) | 50 s | `present`: 18.12.12412.261 at `18\Enterprise`, complete, launchable, ManagedDesktop, en-US and ja-JP; kept. IntPreview 18.15.12505.45 unchanged |
+  | Stage, 4 files (712 s) | 44 s | |
+  | Smoke (783 s) | 71 s | Build, Chromium install and smoke exit 0; headed Chromium; png, webm, trace |
+  | Hot reload (851 s) | 68 s | Ready 14.5 s; `HR_V2` 2.1 s after the edit from PID 10768 (`changes applied in 2050ms`); 4 processes ended, port 5199 free |
+  | Complete, fetch (2 chunks), verify (962 s) | 111 s | Secret scan clean |
+
+- **Bug found live and fixed:** the first Apply (run `20261207-025653-601e`) failed at staging with "Run … has already started". The VS step runs before staging and wrote `vs-install.json` into `verify\<run>`, and `Write-DevBoxFile.ps1` treats any `verify\<run>` folder as a started run. The mocked tests couldn't catch it, because they mock both box scripts. Fix: the VS step keeps `vs-install.json` and `vs-logs\` in `C:\ProgramData\akadevmon\vs\runs\<run>`, and `Complete-DevBoxRun.ps1` copies them into `system\`. The run gate is unchanged. The second Apply above passed with the fix.
+- **Not exercised live:** a new VS install through the run's own task (`started`, `running`, `done`, the log copy into `vs-logs`), because the spike's instance was there and was kept.
 
 ## The work in progress (spec)
 
@@ -284,9 +301,10 @@ These are the Dev Box product gaps found on spike-02 (evidence in `test-plan-bun
 
 - **`akadevmon-spike-02`** (Dev Center project `VSVendors`; endpoint in `.agency/devbox.system.example.json`). It is **Running**, and nobody has ever signed in to it.
   - Installed: Windows 11 Ent 25H2; VS IntPreview 18.15.12505.45 (complete, launchable); public VS Enterprise 18.12.1 at `C:\Program Files\Microsoft Visual Studio\18\Enterprise` (ManagedDesktop, en-US and ja-JP; from trial 1a); .NET SDK 11.0.100 and pinned 10.0.404; the ja-JP language pack.
-  - Localization is **ja-JP** (system locale, display language, formats, Tokyo Standard Time) for the machine, the welcome screen and new users. Live run 2 set it, and nobody has signed in since. The next sign-in is the first one, which checks whether the UI is Japanese.
+  - Localization is **ja-JP** (system locale, display language, formats, Tokyo Standard Time) for the machine, the welcome screen and new users. Live run 2 set it, and the two bundle runs on 2026-12-07 applied it again, each with one restart. Nobody has signed in since. The next sign-in is the first one, which checks whether the UI is Japanese.
   - Leftovers:
     - `C:\ProgramData\akadevmon\probe\locmachine-orig.json` and the run 2 files under `C:\ProgramData\akadevmon`.
+    - From the bundle runs: `runs\` and `verify\` for `20261207-025653-601e` (failed at staging; its `verify` folder holds only `vs-install.json`) and `20261207-030931-4866` (passed), and `vs\runs\20261207-030931-4866\vs-install.json`. No `akadevmon-vs` task was registered, because VS was `present` both times.
     - From trial 1a: `probe\pubvs\` (bootstrapper, `log.txt`, `dd-logs.zip`), `probe\pubvs-use\`, and the SYSTEM scheduled task `akadevmon-probe-pubvs` (no trigger).
     - From the hot reload trial: `probe\hotreload\` (the app, `log.txt`, the watch logs, `v1.png`, `v2.png`) and the SYSTEM scheduled task `akadevmon-probe-hotreload` (no trigger, `Ready`). No process from it is still running.
   - **Billing:** the pool has `stopOnNoConnect` disabled, so the box runs until the scheduled stop (2026-12-08 06:00Z). Hibernate it when you're done: `az devcenter dev dev-box hibernate`.
@@ -324,6 +342,7 @@ These are the Dev Box product gaps found on spike-02 (evidence in `test-plan-bun
    - Apply and run the skipped tests (`bundle-tests-unrun.patch`).
    - The rest of `akadevmon-bundle.example.md`: create or reset, internal VS (needs a layout or a sign-in), modifying an instance, `dotnet-test` and agent tests, repo sources, other `afterRun` actions.
    - What an escalation restart does to a running VS install.
+   - A new VS install through the run's own task; both live bundle runs found the spike's instance and kept it.
 5. Remaining waves:
    - 0.5 needs an Azure DevOps repo.
    - Wave 2 needs a free box slot.

@@ -15,7 +15,7 @@ $base = 'C:\ProgramData\akadevmon'
 $taskName = 'akadevmon-vs'
 $directory = "$base\vs"
 $log = "$directory\vs.log"
-$verify = "$base\verify\$RunId"
+$results = "$directory\runs\$RunId"
 
 if (@('start', 'status') -cnotcontains $Action) { throw 'Action must be start or status.' }
 if ($RunId -cnotmatch '^\d{8}-\d{6}-[0-9a-f]{4}$') { throw 'RunId is not a run ID.' }
@@ -77,12 +77,12 @@ function Get-Other($Instances) {
 }
 
 function Write-Result([string] $State, $ExitCode, $Seconds, $Target, $Others, $Hits) {
-    New-Item -ItemType Directory -Force -Path $verify | Out-Null
+    New-Item -ItemType Directory -Force -Path $results | Out-Null
     $result = [ordered]@{
         schemaVersion = 1; runId = $RunId; state = $State; exitCode = $ExitCode; seconds = $Seconds; bootstrapperSha256 = $Sha256
         installPath = $installPath; requestedIds = $ids; requestedLanguages = $langs; target = $Target; othersBefore = @($Others); logHits = $Hits
     }
-    [IO.File]::WriteAllText("$verify\vs-install.json", ([pscustomobject] $result | ConvertTo-Json -Depth 6))
+    [IO.File]::WriteAllText("$results\vs-install.json", ([pscustomobject] $result | ConvertTo-Json -Depth 6))
 }
 
 New-Item -ItemType Directory -Force -Path $directory | Out-Null
@@ -200,13 +200,13 @@ $logs = @(Get-ChildItem -Path $temps -Filter 'dd_*.log' -ErrorAction SilentlyCon
         Where-Object { $_.LastWriteTimeUtc -ge $started -and $_.Length -le 64MB -and $_.Name -match '^dd_(bootstrapper|setup|client|installer|installer_elevated)_\d+\.log$' } |
         Sort-Object LastWriteTimeUtc)
 $copies = @($logs | Where-Object { $_.Length -le 5MB } | Select-Object -Last 4)
-if ($copies.Count -gt 0) { New-Item -ItemType Directory -Force -Path "$verify\system\vs-logs" | Out-Null }
+if ($copies.Count -gt 0) { New-Item -ItemType Directory -Force -Path "$results\vs-logs" | Out-Null }
 foreach ($file in $logs) {
     foreach ($line in [IO.File]::ReadLines($file.FullName)) {
         foreach ($key in $patterns.Keys) { if ($line -match $patterns[$key]) { $hits[$key]++ } }
     }
 }
-foreach ($file in $copies) { [IO.File]::WriteAllText("$verify\system\vs-logs\$($file.Name)", ([IO.File]::ReadAllText($file.FullName) -replace '(?i)(sig=|bearer )[^\s&"]+|eyJ[\w-]+\.eyJ[\w.-]+', '$1<redacted>')) }
+foreach ($file in $copies) { [IO.File]::WriteAllText("$results\vs-logs\$($file.Name)", ([IO.File]::ReadAllText($file.FullName) -replace '(?i)(sig=|bearer )[^\s&"]+|eyJ[\w-]+\.eyJ[\w.-]+', '$1<redacted>')) }
 "VS_LOG_HITS=imds:$($hits.imds),vsdrop:$($hits.vsdrop),authFail:$($hits.authFail),manifest:$($hits.manifest)"
 
 $target = Get-Instance | Where-Object { [string] $_.installationPath -eq $installPath } | Select-Object -First 1

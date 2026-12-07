@@ -145,6 +145,21 @@ To rerun it from the same kind of host folder:
 .\Invoke-DcProbe.ps1 -Name hr-status -ScriptPath .\w0-jobstatus.ps1 -Replace @{ '__NAMES__' = 'hotreload'; '__TAIL__' = '200' }   # until DONE
 ```
 
+### Runnable bundle run on `akadevmon-spike-02` (2026-12-07)
+
+**Result: Pass**, all 16 checks in 962 s. The run used `.agency/bundles/spike-02-ja-vs18.md` through `scripts/Invoke-DevBoxRun.ps1 -Bundle`: Plan (6–9 s), then Apply with the plan hash, with nobody signed in. It is the user's runnable path for the items proven above.
+
+| Item | Result |
+|---|---|
+| Windows | The language pack was already there (58 s). The localization was applied, the box restarted, and the next group needed two nudges (n1 right after the boot, n2 3 minutes later), with no escalation restart. The read-back showed ja-JP and Tokyo Standard Time for SYSTEM, the welcome screen and new users, 544 s after the start. |
+| .NET SDK | 10.0.404 `present` (34 s). |
+| Visual Studio | `present` (50 s): the instance from trial 1a (18.12.1, ManagedDesktop, en-US and ja-JP, complete and launchable) was kept, not updated. IntPreview 18.15.12505.45 was unchanged (`visual-studio-others`). |
+| Smoke | Headed bundled Chromium as SYSTEM, build, install and test exit 0 (71 s). |
+| Hot reload | Ready 14.5 s; `HR_V1` → `HR_V2` 2.1 s after the edit in the same process (PID 10768), `C# and Razor changes applied in 2050ms`; 4 processes ended, port 5199 free (68 s). |
+| Evidence | 16/16 checks: facts, smoke, visual-studio, -components, -install, -languages, -others, dotnet-sdk, windows-locale, hot-reload, hot-reload-cleanup, the 4 Playwright checks, secret-scan. |
+| Bug | The first Apply failed at staging: the VS step had written `vs-install.json` into `verify\<run>`, which the staging script treats as a started run. Fixed by keeping VS results in `vs\runs\<run>` until Complete copies them; the second Apply passed. |
+| Not exercised | A new VS install through the run's own task, because the instance was already there. |
+
 The text below still describes the original plan on `akadevmon-spike-01`.
 
 ### 0.1 Resume from hibernation, then a full product run

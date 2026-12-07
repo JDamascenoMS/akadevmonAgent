@@ -450,7 +450,7 @@ A System-only run has no Copilot CLI, token, handoff, helper or polling:
 3. **Visual Studio**, when `visualStudio` is set ([`Install-DevBoxVisualStudio.ps1`](scripts/devbox/Install-DevBoxVisualStudio.ps1)):
    - It records every instance with `vswhere` first. If an instance at the planned path already has every workload, component and language, it reports `present` and stops; the instance is kept and not updated (`ifInstalled` `keep`). An incomplete instance, or one that lacks something, fails the run, because modifying or repairing is not supported yet.
    - Otherwise it downloads the planned public bootstrapper, checks its SHA-256 and Microsoft signature again, and starts it in a detached SYSTEM scheduled task (`akadevmon-vs`) with `--installPath <path> --add <workloads and components> --addProductLang <languages> --quiet --wait --norestart`. It never passes `update` or `modify`, and never names another instance.
-   - A task checks its state every minute, for up to 120 minutes. An interrupted install is started again once. Exit codes 0 and 3010 count as success, and the result is saved in `vs-install.json` with the instance before and after and any installer log lines that mention IMDS, vsdrop, sign-in failures or the channel manifest.
+   - A task checks its state every minute, for up to 120 minutes. An interrupted install is started again once. Exit codes 0 and 3010 count as success, and the result is saved in `vs-install.json` with the instance before and after and any installer log lines that mention IMDS, vsdrop, sign-in failures or the channel manifest. It is kept in `C:\ProgramData\akadevmon\vs\runs\<run>`, outside the run's `verify` folder, because staging refuses a run that has already started; the Complete step adds it to the evidence.
 4. **Stage** (`Write-DevBoxFile.ps1`): writes the smoke project with its generated `nuget.config` and `global.json`.
 5. **Smoke** ([`Invoke-DevBoxSmoke.ps1`](scripts/devbox/Invoke-DevBoxSmoke.ps1)): as SYSTEM, it does the following:
    - Rechecks the staged files.
@@ -541,14 +541,21 @@ These are still open:
   - Public Visual Studio 18.12.1 Enterprise with the ManagedDesktop workload, in English and Japanese, installed as a new instance with exit code 0 in 231 seconds, complete and launchable. The installer's update check for the image's IntPreview channel tried IMDS and vsdrop and failed without effect; the new install needed no sign-in, and the IntPreview instance was unchanged.
   - `dotnet watch` hot reload with .NET SDK 10.0.404: the app answered `HR_V2` about 1 second after the edit from the same process, and its process tree and port were cleaned up.
 
+- **The runnable bundle.** On 2026-12-07, `.agency/bundles/spike-02-ja-vs18.md` ran on the same box with `-Bundle`, Plan then Apply, and passed all 16 checks in 16 minutes:
+  - The language step, the localization with its restart, and the read-back took 9 minutes, including two nudges after the restart.
+  - .NET SDK 10.0.404 and the public Visual Studio instance from the spike were already there. The run reported both `present`, kept the instance as it was, and found the IntPreview instance unchanged.
+  - The smoke test took about 1 minute.
+  - The hot reload test was ready in 14.5 seconds. The app answered `HR_V2` 2.1 seconds after the edit from the same process, and nothing was left running.
+
   Still unproven:
   - That the first sign-in shows the configured display language.
   - A language pack install from scratch within a run, and what happens when the box restarts during it.
+  - A new Visual Studio install through the run's own task: the bundle run found the spike's instance and kept it.
   - The escalation restart, and what happens when it interrupts a Visual Studio install.
-  - The nudge and restart thresholds, which come from four boots.
+  - The nudge and restart thresholds, which come from five boots.
   - The customization task time limit.
   - Updating, modifying or repairing a public Visual Studio instance, and installing internal Visual Studio builds, as SYSTEM.
-  - Mocked Pester tests for the bundle reader, the Visual Studio step, the hot reload step and their checks. They were written but not run, and are not in the repository yet.
+  - Mocked Pester tests for the bundle reader, the Visual Studio step, the hot reload step and their checks. They were written but not run, and are kept in [`docs/wip/bundle-tests-unrun.patch`](docs/wip/bundle-tests-unrun.patch).
 
 ## Run through Agency
 

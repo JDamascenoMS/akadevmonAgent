@@ -142,6 +142,10 @@ if ($VsChannel -cne 'none') {
 }
 Get-ChildItem -LiteralPath $verify -File | Where-Object { $_.Name -like 'vs-*.json' -or @('run-info.json', 'smoke.json', 'hotreload.json') -contains $_.Name } |
     ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination $system -Force }
+# The System-only VS step runs before the run starts, so it keeps its results under vs\runs\<run>.
+$vsResults = "$base\vs\runs\$RunId"
+if (Test-Path -LiteralPath "$vsResults\vs-install.json") { Copy-Item -LiteralPath "$vsResults\vs-install.json" -Destination $system -Force }
+if (Test-Path -LiteralPath "$vsResults\vs-logs") { Copy-Item -LiteralPath "$vsResults\vs-logs" -Destination $system -Recurse -Force }
 $facts.completedUtc = (Get-Date).ToUniversalTime().ToString('o')
 [IO.File]::WriteAllText("$system\facts.json", ([pscustomobject] $facts | ConvertTo-Json -Depth 4))
 'FACTS_OK'

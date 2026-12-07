@@ -1,4 +1,4 @@
-# Handoff: akadevmon Dev Box work (PR #2), 2026-12-06
+# Handoff: akadevmon Dev Box work (PR #2), 2026-12-07
 
 Owner: @JDamascenoMS. Continue from here on the next machine.
 
@@ -16,11 +16,13 @@ This folder lets you continue on another machine. The work came from a local Cop
   - `c2c4abb`: README and agent docs.
   - `8816ddb`: fix for the language checks, found in the first live run.
 
-  `origin/main` is at `424541f` (through the run 2 handoff update), pushed as a fast-forward. The first live System-only run on spike-02 **passed** after the fix (see "Live System-only run"). Trial 1a (public VS as SYSTEM) is committed locally on `v-jdamasceno-finish-system-only-devbox-wip` and is not pushed.
+  `origin/main` is at `4ab8322` (through trial 1a), pushed as a fast-forward. The first live System-only run on spike-02 **passed** after the fix (see "Live System-only run").
+- **The runnable bundle commits on top** (2026-12-07): the hot reload trial (`10d002e`), then the bundle reader, the public VS step, the hot reload step, their checks and the docs. See "Runnable bundle".
 - **Docs in this folder:**
   - `plan-internal-vs-headed-playwright.md`: the main living plan (design, phases, decisions, spike-01 results).
-  - `akadevmon-bundle.example.md`: the proposed declarative bundle (machine → Windows and localization → SDK → VS → tests). The appendix lists what PR #2 supports and what spike-02 proved.
+  - `akadevmon-bundle.example.md`: the proposed declarative bundle (machine → Windows and localization → SDK → VS → tests). The appendix lists what PR #2 supports and what spike-02 proved. The runnable subset is `.agency/bundles/spike-02-ja-vs18.md`.
   - `test-plan-bundle-gaps.md`: the gap test plan (Waves 0–3) with the **live results table for spike-02**.
+  - `bundle-tests-unrun.patch`: Pester tests for the bundle work that were written but never run (see "Runnable bundle").
   - `spike/`: the scripts used for the Wave 0 experiments (see "Spike harness").
 
 ## Resume on a new machine
@@ -170,6 +172,8 @@ At `8816ddb`, with Pester 6.1.0 on PowerShell 7.7:
 - `Invoke-AzureDevVm.Tests.ps1`: 289.
 - `Invoke-DevBoxRun.Tests.ps1`: 191.
 
+**Not rerun since the runnable bundle.** Before the bundle tests were written, the Dev Box file gave 190 passed and 1 failed; the failure was the 5.1 parser test's script count, now 14. See "Runnable bundle" for the unrun tests.
+
 If you run the suite from a harness that leaves stdin open, give it stdin from an empty file (for example `Start-Process -RedirectStandardInput`). Otherwise the tests that start `powershell.exe` can hang.
 
 ### Live System-only run (spike-02, 2026-12-06)
@@ -210,6 +214,25 @@ The host logs are in `host/escalations.log` of the run's evidence folder. The ev
 - A restart during the language install is untested.
 - The customization-task time limit is unknown.
 - That the first sign-in shows a Japanese UI.
+
+## Runnable bundle (2026-12-07)
+
+A bundle `.md` that the user can plan and apply from PowerShell, outside Copilot. It holds only items already proven on spike-02 with nobody signed in. How to run it: `README.md`, "Run a bundle yourself".
+
+- **`.agency/bundles/spike-02-ja-vs18.md`:** spike-02; ja-JP with Tokyo Standard Time; .NET SDK 10.0.404; public VS 18 Release Enterprise with ManagedDesktop, en-US and ja-JP, `ifInstalled: keep`; tests `smoke` (bundled Chromium, feed proxy) and `hot-reload` (`dotnet watch`, port 5199); `afterRun: keep`, `taskMinutes: 20`. The profile `.agency/devbox.vsvendors.profile.json` holds the tenant and Dev Center.
+- **Entry:** `scripts/Invoke-DevBoxRun.ps1 -Bundle <file.md> -Plan`, then `-Apply -ExpectedPlanHash <hash>`. Give exactly one of `-ConfigPath` or `-Bundle`. The plan prints the bundle, the tests, VS, the bootstrapper and hot reload.
+- **`ConvertFrom-DevBoxBundle`** (module):
+  - Reads only fences tagged exactly `json akadevmon`; any other info string containing `akadevmon`, or an unclosed fence, is an error. Top-level keys are merged (a duplicate is an error); `test` blocks are collected in order.
+  - Maps the bundle to a System-only config (`playwright.browser` `chromium`) and validates it with `Assert-DevBoxConfig -ConfigJson`, so the schema and mode rules are the same as for `-ConfigPath`.
+  - Fails with "not supported yet" for: `createIfMissing`, `pool`, `reset`, `azureVm`; `inputMethods`, Windows `version` and `architecture`; `windowsSdk` and SDK `quality`; internal VS channels, a VS `version` other than `latest`, `includeRecommended`, `minimumVersion`, `maxAttempts`; `dotnet-test` and `agent` tests, Edge, test `source`, `projectPath`, `settingsPath`, `filter`, `evidence`, `timeoutMinutes`, `expect`; `afterRun` other than `keep`, `secretScan: false`, run `timeoutMinutes`, `vsMaxAttempts` and `evidence`.
+  - Tests: exactly one `playwright-smoke` test, listed first, plus at most one `dotnet-watch-hot-reload` test.
+- **Public VS step** (`Invoke-DevBoxVisualStudioStep`, `scripts/devbox/Install-DevBoxVisualStudio.ps1`):
+  - The plan follows `aka.ms/vs/18/stable`, downloads the bootstrapper, checks that its SHA-256 matches the URL and that Microsoft signed it, and reads the channel build. URL, SHA-256, signer, version and channel build are in the plan hash, so a new public release needs a new approval. `-Offline` refuses it.
+  - On the box, before the smoke test: `vswhere` first. An instance at the path with everything is `present` and kept (never updated). An incomplete instance, or one that lacks something, fails with "Modifying or repairing an instance is not supported yet." Otherwise the box downloads and rechecks the bootstrapper, and a detached SYSTEM task (`akadevmon-vs`) runs `--installPath … --add … --addProductLang … --quiet --wait --norestart`. Polled every 60 s for up to 120 min; at most 2 starts. Exit 0 or 3010 plus `vswhere` count as success. A failure throws before the smoke test.
+  - The command is 7,203 of the 7,500 allowed characters.
+- **Hot reload step** (`Invoke-DevBoxHotReloadStep`, `scripts/devbox/Invoke-DevBoxHotReload.ps1`): after the smoke test, in one task. It creates the app, runs `dotnet watch --non-interactive --no-launch-profile` on `127.0.0.1:<port>`, edits `HR_V1` → `HR_V2`, records the PID and start times before and after, then kills the tree, shuts the build servers down and checks the port. A failure runs the stop group.
+- **New checks:** `visual-studio-install`, `visual-studio-languages`, `visual-studio-others` (every other instance unchanged), `hot-reload` (marker, same PID, app start and process start, pinned SDK) and `hot-reload-cleanup`. `visual-studio` and `visual-studio-components` are shared with user-session runs; `visual-studio-manifest` is user-session only.
+- **Tests: skipped at the user's request.** The Pester tests for all of the above (bundle reader cases, the plan, the evidence pass and fail cases, apply with mocked `vs-start`/`vs-status`/`hotreload` groups, the box scripts) were written but never run, and are kept in `bundle-tests-unrun.patch`. To use them: `git apply docs/wip/bundle-tests-unrun.patch`, then run the suite (see "Test command and result") and fix what fails. The only test change committed is the Windows PowerShell 5.1 parser test, which now expects 14 box scripts.
 
 ## The work in progress (spec)
 
@@ -297,7 +320,10 @@ These are the Dev Box product gaps found on spike-02 (evidence in `test-plan-bun
    - First check that the first sign-in shows a Japanese UI.
    - Open the VS Installer and sign in there, then disconnect without signing out.
    - Then run the user-session tests: 0.1 resume and product run, 1.1 int.main install, 0.4 user part, 0.6 UI capture, 1.3.
-4. Write the bundle parser and schema (`akadevmon-bundle.example.md`).
+4. ~~Write the bundle parser and schema~~ The runnable subset is done (see "Runnable bundle"). Still to do:
+   - Apply and run the skipped tests (`bundle-tests-unrun.patch`).
+   - The rest of `akadevmon-bundle.example.md`: create or reset, internal VS (needs a layout or a sign-in), modifying an instance, `dotnet-test` and agent tests, repo sources, other `afterRun` actions.
+   - What an escalation restart does to a running VS install.
 5. Remaining waves:
    - 0.5 needs an Azure DevOps repo.
    - Wave 2 needs a free box slot.

@@ -2,6 +2,8 @@
 
 > **Proposal, bundle v1 (draft).** One file describes one run, in this order: machine, Windows, SDKs, Visual Studio, tests, then run settings.
 >
+> **Runnable today:** only the subset in [`.agency/bundles/spike-02-ja-vs18.md`](../../.agency/bundles/spike-02-ja-vs18.md) (`Invoke-DevBoxRun.ps1 -Bundle`). This proposal uses int.main, agent tests and other parts that the runnable reader rejects with "not supported yet".
+>
 > - **What the host reads:** only the fenced blocks tagged `json akadevmon`. Each block is a fragment of one JSON document. The host merges their top-level keys (a duplicate key is an error) and validates the result against `bundle.schema.json`.
 > - **Tests:** each `test` block is paired with the Markdown under the same heading. That text goes to the on-box Copilot agent as its instructions.
 > - **Profile:** infrastructure that rarely changes stays in the profile, `.agency/devbox.json` or `.agency/azure-dev-vm.json`. That covers the tenant, Dev Center endpoint, subscription, network and Copilot CLI pin.

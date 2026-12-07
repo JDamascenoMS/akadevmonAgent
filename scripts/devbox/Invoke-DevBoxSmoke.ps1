@@ -55,7 +55,7 @@ function Invoke-LoggedStep([string] $FilePath, [string[]] $Arguments, [string] $
 
 $run = "$base\runs\$RunId"
 $verify = "$base\verify\$RunId"
-if (Test-Path -LiteralPath $verify) { throw "Run $RunId has already started." }
+if (Test-Path -LiteralPath "$verify\run-info.json") { throw "Run $RunId has already started." }
 $expected = ConvertFrom-HashList $ExpectedFiles
 $present = @(Get-ChildItem -LiteralPath $run -Recurse -File | ForEach-Object { $_.FullName.Substring($run.Length + 1).Replace('\', '/') })
 if ($present.Count -ne $expected.Count) { throw "Run $RunId has $($present.Count) staged files; the plan has $($expected.Count)." }

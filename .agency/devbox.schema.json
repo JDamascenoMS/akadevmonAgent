@@ -29,20 +29,39 @@
     ]
   },
   "then": {
-    "description": "System-only run: no user session, Copilot CLI or Visual Studio.",
+    "description": "System-only run: no user session or Copilot CLI. Only public Visual Studio (channel Release) can be installed as SYSTEM.",
     "not": {
-      "anyOf": [
-        {
-          "required": [
-            "copilotCli"
-          ]
+      "required": [
+        "copilotCli"
+      ]
+    },
+    "properties": {
+      "visualStudio": {
+        "properties": {
+          "channel": {
+            "const": "Release"
+          }
         },
-        {
-          "required": [
-            "visualStudio"
+        "not": {
+          "anyOf": [
+            {
+              "required": [
+                "includeRecommended"
+              ]
+            },
+            {
+              "required": [
+                "minimumVersion"
+              ]
+            },
+            {
+              "required": [
+                "maxAttempts"
+              ]
+            }
           ]
         }
-      ]
+      }
     }
   },
   "else": {
@@ -51,8 +70,17 @@
       "copilotCli"
     ],
     "not": {
-      "required": [
-        "windows"
+      "anyOf": [
+        {
+          "required": [
+            "windows"
+          ]
+        },
+        {
+          "required": [
+            "hotReload"
+          ]
+        }
       ]
     },
     "properties": {
@@ -61,6 +89,30 @@
           "headless": {
             "const": false
           }
+        }
+      },
+      "visualStudio": {
+        "properties": {
+          "channel": {
+            "enum": [
+              "int.main",
+              "IntPreview"
+            ]
+          }
+        },
+        "not": {
+          "anyOf": [
+            {
+              "required": [
+                "languagePacks"
+              ]
+            },
+            {
+              "required": [
+                "ifInstalled"
+              ]
+            }
+          ]
         }
       }
     }
@@ -168,9 +220,11 @@
           "const": 18
         },
         "channel": {
+          "description": "int.main and IntPreview: internal builds, installed by Copilot CLI in the signed-in user's session (browser msedge). Release: the public channel (VisualStudio.18.Release), installed as SYSTEM in a System-only run (browser chromium).",
           "enum": [
             "int.main",
-            "IntPreview"
+            "IntPreview",
+            "Release"
           ]
         },
         "edition": {
@@ -222,6 +276,39 @@
           "minimum": 1,
           "maximum": 5,
           "default": 2
+        },
+        "languagePacks": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 5,
+          "uniqueItems": true,
+          "description": "Channel Release only: Visual Studio UI languages. Defaults to en-US.",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z]{2,3}-[A-Z]{2}$"
+          }
+        },
+        "ifInstalled": {
+          "enum": [
+            "keep"
+          ],
+          "default": "keep",
+          "description": "Channel Release only: an instance that already satisfies the plan at the installation path is kept as is, never updated."
+        }
+      }
+    },
+    "hotReload": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "System-only runs: after the smoke test, run a minimal ASP.NET Core app under dotnet watch as SYSTEM, change its source and check that the response changes while the process stays the same.",
+      "required": [
+        "port"
+      ],
+      "properties": {
+        "port": {
+          "type": "integer",
+          "minimum": 1024,
+          "maximum": 65535
         }
       }
     },
@@ -240,7 +327,7 @@
             "chromium"
           ],
           "default": "msedge",
-          "description": "msedge: the box's Edge, run by Copilot CLI in the signed-in user's session. chromium: Playwright's bundled Chromium, run as SYSTEM with no user session, Copilot CLI or Visual Studio (Edge exits with code 1002 as SYSTEM)."
+          "description": "msedge: the box's Edge, run by Copilot CLI in the signed-in user's session. chromium: Playwright's bundled Chromium, run as SYSTEM with no user session or Copilot CLI (Edge exits with code 1002 as SYSTEM); only public Visual Studio (channel Release) can be installed."
         },
         "headless": {
           "type": "boolean",

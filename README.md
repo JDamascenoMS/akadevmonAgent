@@ -1,6 +1,6 @@
 # Agency Azure Development VM Agent
 
-This repository contains an Agency-compatible GitHub Copilot agent that plans and provisions a private Azure Windows development VM. It installs selected .NET SDKs and Visual Studio workloads, enables Microsoft Entra sign-in, assigns VM-scoped login roles, and configures auto-shutdown. Visual Studio comes from the public 2022 release or, optionally, from an [internal build](#internal-visual-studio-builds). Optionally, a local test user signs in automatically so that [headed Playwright tests](#headed-test-runs) can run on the VM and upload their evidence. The same Visual Studio and headed Playwright work can instead run unattended on an existing [Microsoft Dev Box](#microsoft-dev-box-runs), driven by GitHub Copilot CLI on the box. A System-only Dev Box run needs no user session or Copilot CLI: it installs pinned .NET SDKs and Windows language settings as SYSTEM, then runs the smoke test in Playwright's bundled Chromium.
+This repository contains an Agency-compatible GitHub Copilot agent that plans and provisions a private Azure Windows development VM. It installs selected .NET SDKs and Visual Studio workloads, enables Microsoft Entra sign-in, assigns VM-scoped login roles, and configures auto-shutdown. Visual Studio comes from the public 2022 release or, optionally, from an [internal build](#internal-visual-studio-builds). Optionally, a local test user signs in automatically so that [headed Playwright tests](#headed-test-runs) can run on the VM and upload their evidence. The same Visual Studio and headed Playwright work can instead run unattended on an existing [Microsoft Dev Box](#microsoft-dev-box-runs), driven by GitHub Copilot CLI on the box. A System-only Dev Box run needs no user session or Copilot CLI: it installs pinned .NET SDKs, Windows language settings and public Visual Studio as SYSTEM, then runs the smoke test in Playwright's bundled Chromium and, optionally, a `dotnet watch` hot reload test. A [bundle](#run-a-bundle-yourself) describes such a run in one Markdown file that you can plan and apply yourself.
 
 It can run directly as a repository agent or be installed as an Agency/Copilot plugin.
 
@@ -232,7 +232,8 @@ Blobs are never deleted by this tool. Use a lifecycle management rule on the `te
 
 - Every step is a customization task that runs as SYSTEM. The box needs no signed-in session, and no Copilot CLI or GitHub token is used.
 - They can install pinned .NET SDKs and a Windows language with machine-wide localization. They then build the smoke project and run it in Playwright's bundled Chromium, headed or headless.
-- They never install Visual Studio.
+- They can install public Visual Studio (`channel` `Release`) as a new instance, and run a `dotnet watch` hot reload test after the smoke test.
+- They never run the Visual Studio Installer for internal channels, and never modify, update or repair an existing instance.
 - A System-only run passed on a box in December 2026; see [Not yet verified on a box](#not-yet-verified-on-a-box) for what is still open.
 
 Each configuration selects one target with `target`. The VM path above is unchanged.
@@ -265,12 +266,17 @@ Copy [`.agency/devbox.example.json`](.agency/devbox.example.json) (a user-sessio
 - **`copilotCli`:** required for user-session runs and refused for System-only runs.
   - It pins the Copilot CLI release by version and by the SHA-256 of `copilot-win32-x64.zip` from the `github/copilot-cli` release.
   - The box refuses any other download.
-- **`visualStudio`** is optional, and only for user-session runs:
-  - `majorVersion` is 18, and `channel` is `int.main` or `IntPreview`.
+- **`visualStudio`** is optional:
+  - `majorVersion` is 18.
   - `workloads` and `components` come from the allowlist in the schema.
-  - `minimumVersion` is either a four-part version or `latest`. The host resolves `latest` to the channel's current build when it plans.
-  - `maxAttempts` (1-5) limits how often the installer may run.
-  - It is refused with `chromium`. On a Dev Box, the Visual Studio Installer running as SYSTEM failed with 1603 and left the instance incomplete and not launchable.
+  - In user-session runs, `channel` is `int.main` or `IntPreview` (`Release` is refused):
+    - `minimumVersion` is either a four-part version or `latest`. The host resolves `latest` to the channel's current build when it plans.
+    - `maxAttempts` (1-5) limits how often the installer may run.
+  - In System-only runs, `channel` must be `Release` (public Visual Studio). Internal channels are refused: on a Dev Box, the Visual Studio Installer running as SYSTEM cannot sign in to vsdrop, fails with 1603 and leaves the instance incomplete and not launchable.
+    - `languagePacks` lists Visual Studio UI languages, such as `en-US` and `ja-JP`.
+    - `ifInstalled` is `keep`, the only value so far.
+    - `minimumVersion`, `maxAttempts` and `includeRecommended` are not supported yet.
+- **`hotReload`** is optional, and only for System-only runs. `port` (1024-65535) is the local port of the test app.
 - **`playwright`:**
   - `smokeUrl` is the HTTPS page that the smoke test opens.
   - `browser` is `msedge` (the default) or `chromium`, and selects the mode. Edge exits with code 1002 when it runs as SYSTEM, so System-only runs use Playwright's bundled Chromium.
@@ -299,18 +305,18 @@ Copy [`.agency/devbox.example.json`](.agency/devbox.example.json) (a user-sessio
 pwsh -NoProfile -File .\scripts\Invoke-DevBoxRun.ps1 -ConfigPath .\.agency\devbox.json -Plan
 ```
 
-Planning checks that Azure CLI is signed in to the configured tenant and that the box exists, and shows its power state. For a Visual Studio `latest`, it follows the channel's public `aka.ms` redirect. It then reads the build version from the channel manifest with a vsdrop token, which it discards, as for [internal builds](#internal-visual-studio-builds) on a VM. For `dotnetSdks`, it reads the .NET release metadata to resolve `latest` and to find the SHA-512 of each installer. Planning changes nothing. It prints the mode, the browser, the NuGet sources, the SDKs and the Windows settings.
+Planning checks that Azure CLI is signed in to the configured tenant and that the box exists, and shows its power state. For a Visual Studio `latest`, it follows the channel's public `aka.ms` redirect. It then reads the build version from the channel manifest with a vsdrop token, which it discards, as for [internal builds](#internal-visual-studio-builds) on a VM. For public Visual Studio (`channel` `Release`), it follows `aka.ms/vs/<major>/stable`, downloads the bootstrapper, checks that its SHA-256 matches the one in its download URL and that Microsoft signed it, and reads the current build from the public channel manifest. For `dotnetSdks`, it reads the .NET release metadata to resolve `latest` and to find the SHA-512 of each installer. Planning changes nothing. It prints the mode, the browser, the NuGet sources, the SDKs, the Windows settings, Visual Studio and hot reload.
 
 The plan hash covers:
 
 - the mode, the tenant, endpoint, project and box;
 - the Copilot CLI version and SHA-256, in user-session runs;
-- the resolved Visual Studio build, the Playwright settings (smoke URL, browser, headless and NuGet sources) and the timeouts;
-- each resolved .NET SDK with its SHA-512, and the Windows settings. The generated `nuget.config` and `global.json` follow from these settings;
+- the resolved Visual Studio build, or for public Visual Studio the bootstrapper's URL, SHA-256, signer and version, the channel's build, the install path and the languages; the Playwright settings (smoke URL, browser, headless and NuGet sources) and the timeouts;
+- each resolved .NET SDK with its SHA-512, the Windows settings and the hot reload port. The generated `nuget.config` and `global.json` follow from these settings;
 - the SHA-256 of every box script and smoke project file, and, in user-session runs, of the generated handoff and prompt;
 - the steps.
 
-It never includes the GitHub token. A new build in the channel, a new SDK for `latest`, or any changed file needs a new approval. `-Offline` skips the Azure and release metadata checks. It refuses a Visual Studio `latest`, and any SDK whose version and `sha512` are not both pinned.
+It never includes the GitHub token. A new build in the channel, a new public Visual Studio release, a new SDK for `latest`, or any changed file needs a new approval. `-Offline` skips the Azure and release metadata checks. It refuses a Visual Studio `latest`, public Visual Studio, and any SDK whose version and `sha512` are not both pinned.
 
 ```powershell
 pwsh -NoProfile -File .\scripts\Invoke-DevBoxRun.ps1 `
@@ -328,12 +334,64 @@ Apply prints a JSON result with these fields:
 
 The exit code is 0 for `Passed`, 2 for `NoUserSession` and 1 for `Failed`. System-only runs need no session, so they never report `NoUserSession`. An infrastructure failure prints an error instead of a result. That error says whether the run was stopped and where its evidence and the host logs are.
 
-The evidence is extracted into `devbox-evidence\<run-id>\evidence`; change the location with `-EvidenceDirectory`. `verification.json` and `host-facts.json` are written next to it. `host-facts.json` holds the SDK and Windows results that the host read from SYSTEM task output.
+The evidence is extracted into `devbox-evidence\<run-id>\evidence`; change the location with `-EvidenceDirectory`. `verification.json` and `host-facts.json` are written next to it. `host-facts.json` holds the SDK, Windows, Visual Studio and hot reload results that the host read from SYSTEM task output.
 
 How long a run takes:
 
 - A user-session run takes at least several minutes, plus Visual Studio installation time, and uses AI credits.
-- A System-only run uses no AI credits. In the spike, a language pack took about 15 minutes to install, and a restart took 3-4 minutes.
+- A System-only run uses no AI credits. In the spike, a language pack took about 15 minutes to install, a restart took 3-4 minutes, and a new public Visual Studio 18 Enterprise instance with one workload took about 4 minutes.
+
+### Run a bundle yourself
+
+A bundle is a Markdown file whose fenced blocks tagged `json akadevmon` describe one System-only run: the machine, Windows, SDKs, Visual Studio, the tests and the run settings. [`.agency/bundles/spike-02-ja-vs18.md`](.agency/bundles/spike-02-ja-vs18.md) is the runnable example: Japanese Windows (Tokyo time), .NET SDK 10.0.404, public Visual Studio 18 Enterprise with the ManagedDesktop workload in English and Japanese, the bundled-Chromium smoke test and a `dotnet watch` hot reload test on `akadevmon-spike-02`. It reads the tenant and Dev Center from [`.agency/devbox.vsvendors.profile.json`](.agency/devbox.vsvendors.profile.json).
+
+`-Bundle` compiles the bundle into a System-only configuration and validates it against the same schema and mode rules as `-ConfigPath`. Give exactly one of the two. Only blocks tagged exactly `json akadevmon` are read; their top-level keys are merged, a key defined twice is an error, and each `test` block adds one test in file order. The first test must be the `playwright-smoke` test.
+
+Anything the product cannot run yet fails the plan with "not supported yet" instead of being ignored:
+
+- creating or resetting a box (`createIfMissing`, `pool`, `reset`) and Azure VMs;
+- internal Visual Studio channels (`int.main`, `IntPreview`), a pinned Visual Studio `version` other than `latest`, `includeRecommended`;
+- Edge, `dotnet-test` and `agent` tests, and test sources from repositories;
+- `windowsSdk`, SDK `quality`, `inputMethods`;
+- any `afterRun` other than `keep`, and turning off the secret scan.
+
+You need:
+
+- PowerShell 7.4 or later (`pwsh`).
+- Azure CLI and its `devcenter` extension:
+
+  ```powershell
+  winget install Microsoft.AzureCLI
+  az extension add --name devcenter
+  ```
+
+  winget installs Azure CLI under `%LOCALAPPDATA%\Programs\AzureCLI\bin` for a user-scope install. If `az` is not found in a new window, add that folder to `PATH`, for example `$env:PATH = "$env:LOCALAPPDATA\Programs\AzureCLI\bin;$env:PATH"`.
+- A sign-in to the tenant: `az login --tenant 72f988bf-86f1-41af-91ab-2d7cd011db47`.
+- The Dev Box User role in the `VSVendors` project and the box named in the bundle. Nobody needs to be signed in to the box.
+
+From the repository root, plan first. Planning reads the box's state, downloads today's public Visual Studio bootstrapper to check its SHA-256 and Microsoft signature, and changes nothing:
+
+```powershell
+pwsh -NoProfile -File .\scripts\Invoke-DevBoxRun.ps1 -Bundle .\.agency\bundles\spike-02-ja-vs18.md -Plan
+```
+
+Review the steps and warnings, then apply with the printed plan hash:
+
+```powershell
+pwsh -NoProfile -File .\scripts\Invoke-DevBoxRun.ps1 -Bundle .\.agency\bundles\spike-02-ja-vs18.md -Apply -ExpectedPlanHash <plan-hash>
+```
+
+Add `-EvidenceDirectory <folder>` to choose where the evidence goes. The exit code is 0 for `Passed` and 1 for `Failed`; an infrastructure failure prints an error that says whether the run was stopped. A plan with public Visual Studio cannot be made with `-Offline`.
+
+Before you run it, know that:
+
+- **A new public Visual Studio release changes the plan hash.** The plan pins today's bootstrapper (its URL, SHA-256 and version), not a Visual Studio build, because the bootstrapper installs the channel's current release. Plan again and approve the new hash.
+- **An existing instance is kept, never updated.** If the instance at the bundle's path already has every workload and language, the run reports `present` and keeps it, even when a newer release exists. If it lacks any of them, the run fails, because modifying, updating or repairing is not supported yet. Other instances, such as the image's IntPreview, are never touched; the `visual-studio-others` check proves it.
+- **The Windows step always restarts the box**, also when the settings already match. That ends any session signed in to the box.
+- **An escalation restart can interrupt the Visual Studio install.** The install is started again once. If the interrupted install left an incomplete instance at the path, the second start fails with "Modifying or repairing an instance is not supported yet."
+- **Hot reload is `dotnet watch` hot reload as SYSTEM.** Visual Studio IDE hot reload needs devenv in a signed-in session and is not tested.
+- **The box must already exist.** The run starts it if it is stopped, and leaves it running.
+- **The first sign-in is not verified.** That the first user to sign in sees the configured display language is still unproven.
 
 ### What happens on the box
 
@@ -389,14 +447,23 @@ A System-only run has no Copilot CLI, token, handoff, helper or polling:
    - Creates `C:\ProgramData\akadevmon` with the same permissions and prints `SYSTEM_OK`.
    - It does not download Copilot CLI or register any task.
    - The .NET SDKs are then installed as in a user-session run.
-3. **Stage** (`Write-DevBoxFile.ps1`): writes the smoke project with its generated `nuget.config` and `global.json`.
-4. **Smoke** ([`Invoke-DevBoxSmoke.ps1`](scripts/devbox/Invoke-DevBoxSmoke.ps1)): as SYSTEM, it does the following:
+3. **Visual Studio**, when `visualStudio` is set ([`Install-DevBoxVisualStudio.ps1`](scripts/devbox/Install-DevBoxVisualStudio.ps1)):
+   - It records every instance with `vswhere` first. If an instance at the planned path already has every workload, component and language, it reports `present` and stops; the instance is kept and not updated (`ifInstalled` `keep`). An incomplete instance, or one that lacks something, fails the run, because modifying or repairing is not supported yet.
+   - Otherwise it downloads the planned public bootstrapper, checks its SHA-256 and Microsoft signature again, and starts it in a detached SYSTEM scheduled task (`akadevmon-vs`) with `--installPath <path> --add <workloads and components> --addProductLang <languages> --quiet --wait --norestart`. It never passes `update` or `modify`, and never names another instance.
+   - A task checks its state every minute, for up to 120 minutes. An interrupted install is started again once. Exit codes 0 and 3010 count as success, and the result is saved in `vs-install.json` with the instance before and after and any installer log lines that mention IMDS, vsdrop, sign-in failures or the channel manifest.
+4. **Stage** (`Write-DevBoxFile.ps1`): writes the smoke project with its generated `nuget.config` and `global.json`.
+5. **Smoke** ([`Invoke-DevBoxSmoke.ps1`](scripts/devbox/Invoke-DevBoxSmoke.ps1)): as SYSTEM, it does the following:
    - Rechecks the staged files.
    - Builds the smoke project.
    - Runs Playwright's `install chromium`.
    - Opens the URL in the bundled Chromium, headed in session 0 or headless, and saves a screenshot, a video and a trace.
    - Records the SDK version and each exit code in `smoke.json`.
-5. **Complete** and **Fetch**, as in a user-session run.
+6. **Hot reload**, when `hotReload` is set ([`Invoke-DevBoxHotReload.ps1`](scripts/devbox/Invoke-DevBoxHotReload.ps1)): as SYSTEM, with `DOTNET_CLI_UI_LANGUAGE=en`, it does the following:
+   - Rechecks the staged `nuget.config`, and creates a minimal ASP.NET Core app whose only endpoint answers `HR_V1`, next to the staged `global.json`.
+   - Starts `dotnet watch --non-interactive` on `127.0.0.1:<port>`, waits until the app answers, and records the app process's PID and start time.
+   - Changes the source to answer `HR_V2`, waits for the new answer and records the PID and start time again.
+   - Stops the whole process tree, checks that no process of it is left and that the port is free, and saves `hotreload.json` with the `dotnet watch` log.
+7. **Complete** and **Fetch**, as in a user-session run.
 
 If a customization group stays `NotStarted`, apply queues a trivial nudge group after 3 minutes; a new group often releases a stuck one. Apply also queues a nudge right after it starts or creates the box.
 
@@ -413,11 +480,16 @@ The host ignores the agent's own verdict in `result.json` and passes the run onl
 | `copilot-exit`, `copilot-task` | User-session runs | Copilot CLI and its scheduled task exited with 0. |
 | `finished-in-time` | User-session runs | The host did not have to stop the run. |
 | `smoke` | System-only runs | `system/smoke.json` is for this run, and the build, `install chromium` and the smoke test exited with 0. |
-| `visual-studio` | With `visualStudio` | `vswhere` shows the configured channel, edition and path, complete and launchable, at the minimum version or later. |
+| `visual-studio` | With `visualStudio` | `vswhere` shows the configured channel, edition and path, complete and launchable, at the minimum version or later. In System-only runs, there is no minimum; the detail shows the installed version and the channel's build when the plan was made. |
 | `visual-studio-components` | With `visualStudio` | `vswhere -requires` matches that instance. |
-| `visual-studio-manifest` | With `visualStudio` | No installer log says "Unable to download the channel manifest". |
+| `visual-studio-manifest` | User-session runs with `visualStudio` | No installer log says "Unable to download the channel manifest". |
+| `visual-studio-install` | System-only runs with `visualStudio` | `system/vs-install.json` is for this run and this bootstrapper. Either the instance was already there with everything (`present`, kept), or the installer exited with 0 or 3010 and installed the channel's planned build or a later one. The host saw the same state. |
+| `visual-studio-languages` | System-only runs with `visualStudio` | The instance has every language in `languagePacks`. |
+| `visual-studio-others` | System-only runs with `visualStudio` | Every other instance seen before the step is still there, at the same version, complete and launchable as before. |
 | `dotnet-sdk` | With `dotnetSdks` | The SYSTEM task reported every SDK installed. In System-only runs, the smoke build also used the SDK that `global.json` pins. |
 | `windows-locale` | With `windows` | After the restart, the system locale, the formats of SYSTEM, the welcome screen and new users, the time zone and the UI language match. The language may read as its neutral form, such as `ja` for `ja-JP`. |
+| `hot-reload` | With `hotReload` | `system/hotreload.json` is for this run. The app answered `HR_V1`, then `HR_V2` after the edit, with the same PID, process start time and app start time, using the pinned SDK. |
+| `hot-reload-cleanup` | With `hotReload` | No process of the `dotnet watch` tree and no new build server is left, and the port is free. |
 | `playwright-png`, `playwright-webm`, `playwright-zip` | Both modes | The screenshot, video and trace exist and have valid file signatures. |
 | `playwright-result` | Both modes | The smoke test reports exit code 0 with the planned browser, headed or headless as planned. |
 | `secret-scan` | Both modes | No GitHub token, JWT or SAS signature pattern is found in any file, including inside the trace. |
@@ -465,12 +537,18 @@ These are still open:
   - The ja-JP language pack installed in 14.6 minutes in a detached task.
   - The NuGet feed proxy worked anonymously when nuget.org failed.
 
+  On 2026-12-07, two more spike scripts on the same box, each a SYSTEM customization task with nobody signed in, proved the steps that bundles add:
+  - Public Visual Studio 18.12.1 Enterprise with the ManagedDesktop workload, in English and Japanese, installed as a new instance with exit code 0 in 231 seconds, complete and launchable. The installer's update check for the image's IntPreview channel tried IMDS and vsdrop and failed without effect; the new install needed no sign-in, and the IntPreview instance was unchanged.
+  - `dotnet watch` hot reload with .NET SDK 10.0.404: the app answered `HR_V2` about 1 second after the edit from the same process, and its process tree and port were cleaned up.
+
   Still unproven:
   - That the first sign-in shows the configured display language.
   - A language pack install from scratch within a run, and what happens when the box restarts during it.
-  - The escalation restart.
+  - The escalation restart, and what happens when it interrupts a Visual Studio install.
   - The nudge and restart thresholds, which come from four boots.
   - The customization task time limit.
+  - Updating, modifying or repairing a public Visual Studio instance, and installing internal Visual Studio builds, as SYSTEM.
+  - Mocked Pester tests for the bundle reader, the Visual Studio step, the hot reload step and their checks. They were written but not run, and are not in the repository yet.
 
 ## Run through Agency
 

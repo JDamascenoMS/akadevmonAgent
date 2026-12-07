@@ -1,8 +1,10 @@
 #Requires -Version 7.4
 [CmdletBinding(DefaultParameterSetName = 'Plan')]
 param(
-    [Parameter(Mandatory)]
     [string] $ConfigPath,
+
+    # A bundle .md (fenced 'json akadevmon' blocks); compiled to a System-only configuration.
+    [string] $Bundle,
 
     [Parameter(ParameterSetName = 'Plan')]
     [switch] $Plan,
@@ -28,7 +30,17 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 Import-Module (Join-Path $PSScriptRoot 'AzureDevVm.psm1') -Force
 
-$config = Assert-DevBoxConfig -ConfigPath $ConfigPath
+$bundleInfo = $null
+if ([string]::IsNullOrEmpty($ConfigPath) -eq [string]::IsNullOrEmpty($Bundle)) {
+    throw 'Give exactly one of -ConfigPath or -Bundle.'
+}
+if ($Bundle) {
+    $bundleInfo = ConvertFrom-DevBoxBundle -Path $Bundle
+    $config = $bundleInfo.Config
+}
+else {
+    $config = Assert-DevBoxConfig -ConfigPath $ConfigPath
+}
 $boxState = $null
 if (-not $Offline) {
     $boxState = Invoke-DevBoxPreflight -Config $config
@@ -59,6 +71,10 @@ if ($OutputFormat -eq 'Json') {
 
 Write-Output "Plan hash: $($generatedPlan.planHash)"
 Write-Output "Target: $($generatedPlan.target)"
+if ($bundleInfo) {
+    Write-Output "Bundle: $($bundleInfo.Path) (profile $($bundleInfo.ProfilePath))"
+    Write-Output "Tests: $(@($bundleInfo.Tests | ForEach-Object { "$($_.id) ($($_.kind))" }) -join ', ')"
+}
 if ($Offline) {
     Write-Warning 'Offline plan: Azure authentication, the Dev Box and its state were not checked.'
 }
@@ -80,7 +96,12 @@ else {
     Write-Output 'Copilot CLI: not used'
 }
 $visualStudio = $generatedPlan.visualStudio
-if ($visualStudio) {
+if ($visualStudio -and $visualStudio.channel -ceq 'Release') {
+    Write-Output "Visual Studio: $($visualStudio.channelId) $($visualStudio.edition) at $($visualStudio.installationPath), today $($visualStudio.channelDisplayVersion) (build $($visualStudio.channelBuild)); if an instance there already has everything: $($visualStudio.ifInstalled)"
+    Write-Output "Bootstrapper: $($visualStudio.bootstrapperVersion), SHA-256 $($visualStudio.bootstrapperSha256), signed by $($visualStudio.bootstrapperSigner)"
+    Write-Output "Components: $(@($visualStudio.components) -join ', '); languages: $(@($visualStudio.languagePacks) -join ', ')"
+}
+elseif ($visualStudio) {
     $resolved = if ($visualStudio.minimumVersionSource -ceq 'latest') { "latest $($visualStudio.channel) build, drop $($visualStudio.dropId)" } else { 'pinned' }
     Write-Output "Visual Studio: $($visualStudio.channelId) $($visualStudio.edition) at $($visualStudio.minimumVersion) or later ($resolved)"
     Write-Output "Components: $(@($visualStudio.components) -join ', ')"
@@ -99,6 +120,9 @@ $windows = $generatedPlan.windows
 if ($windows) {
     $zone = if ($windows.timeZone) { $windows.timeZone } else { 'unchanged' }
     Write-Output "Windows: display language $($windows.displayLanguage), formats $($windows.regionalFormat), system locale $($windows.systemLocale), time zone $zone"
+}
+if ($generatedPlan.hotReload) {
+    Write-Output "Hot reload: dotnet watch test on port $($generatedPlan.hotReload.port) (HR_V1 -> HR_V2 in the same process)"
 }
 if ($generatedPlan.handoffSha256) {
     Write-Output "Handoff SHA-256: $($generatedPlan.handoffSha256)"

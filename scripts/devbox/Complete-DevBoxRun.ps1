@@ -15,7 +15,7 @@ $maxFileBytes = 16MB
 $softZipBytes = 20MB
 if ($RunId -cnotmatch '^\d{8}-\d{6}-[0-9a-f]{4}$') { throw 'RunId is not a run ID.' }
 if (@('true', 'false') -cnotcontains $StopIfRunning) { throw 'StopIfRunning must be true or false.' }
-if (@('none', 'int.main', 'IntPreview') -cnotcontains $VsChannel) { throw "VsChannel '$VsChannel' is not allowed." }
+if (@('none', 'int.main', 'IntPreview', 'Release') -cnotcontains $VsChannel) { throw "VsChannel '$VsChannel' is not allowed." }
 $required = @($RequiredComponents.Split(',') | Where-Object { $_ })
 foreach ($id in $required) {
     if ($id -cnotmatch '^Microsoft\.VisualStudio\.(Workload|Component|ComponentGroup)\.[A-Za-z0-9.]{1,120}$') { throw "Component ID '$id' is not allowed." }
@@ -140,7 +140,7 @@ if ($VsChannel -cne 'none') {
         }
     }
 }
-Get-ChildItem -LiteralPath $verify -File | Where-Object { $_.Name -like 'vs-*.json' -or $_.Name -eq 'run-info.json' -or $_.Name -eq 'smoke.json' } |
+Get-ChildItem -LiteralPath $verify -File | Where-Object { $_.Name -like 'vs-*.json' -or @('run-info.json', 'smoke.json', 'hotreload.json') -contains $_.Name } |
     ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination $system -Force }
 $facts.completedUtc = (Get-Date).ToUniversalTime().ToString('o')
 [IO.File]::WriteAllText("$system\facts.json", ([pscustomobject] $facts | ConvertTo-Json -Depth 4))

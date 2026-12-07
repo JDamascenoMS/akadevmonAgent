@@ -1981,7 +1981,7 @@ Describe 'Dev Box scripts' {
 
     It 'parse with the Windows PowerShell 5.1 parser' -Skip:(-not $IsWindows) {
         $paths = @(Get-ChildItem -LiteralPath (Join-Path $script:root 'scripts\devbox') -Filter '*.ps1' | ForEach-Object FullName)
-        $paths.Count | Should -Be 12
+        $paths.Count | Should -Be 14
         $list = ($paths | ForEach-Object { "'$_'" }) -join ','
         $probe = "foreach (`$p in @($list)) { `$e = `$null; [void] [Management.Automation.Language.Parser]::ParseFile(`$p, [ref] `$null, [ref] `$e); if (`$e) { `$p + ': ' + `$e[0].Message } }; 'parsed'"
         (Invoke-TestWindowsPowerShell -Command $probe).Lines | Should -Be @('parsed')

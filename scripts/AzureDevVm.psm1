@@ -2345,16 +2345,18 @@ $script:DevBoxLanguageMaxStarts = 3
 $script:DevBoxDefaultNugetSource = 'https://packagefeedproxy.microsoft.io/nuget/v3/index.json'
 $script:DevBoxDotnetReleasesIndex = 'https://builds.dotnet.microsoft.com/dotnet/release-metadata/releases-index.json'
 $script:DevBoxSystemScripts = [ordered]@{
-    Initialize = 'scripts/devbox/Initialize-DevBox.ps1'
-    Write      = 'scripts/devbox/Write-DevBoxFile.ps1'
-    Start      = 'scripts/devbox/Start-DevBoxRun.ps1'
-    Status     = 'scripts/devbox/Get-DevBoxRunStatus.ps1'
-    Smoke      = 'scripts/devbox/Invoke-DevBoxSmoke.ps1'
-    Complete   = 'scripts/devbox/Complete-DevBoxRun.ps1'
-    Read       = 'scripts/devbox/Read-DevBoxEvidence.ps1'
-    Sdk        = 'scripts/devbox/Install-DevBoxDotnetSdk.ps1'
-    Language   = 'scripts/devbox/Install-DevBoxLanguage.ps1'
-    Locale     = 'scripts/devbox/Set-DevBoxLocale.ps1'
+    Initialize   = 'scripts/devbox/Initialize-DevBox.ps1'
+    Write        = 'scripts/devbox/Write-DevBoxFile.ps1'
+    Start        = 'scripts/devbox/Start-DevBoxRun.ps1'
+    Status       = 'scripts/devbox/Get-DevBoxRunStatus.ps1'
+    Smoke        = 'scripts/devbox/Invoke-DevBoxSmoke.ps1'
+    Complete     = 'scripts/devbox/Complete-DevBoxRun.ps1'
+    Read         = 'scripts/devbox/Read-DevBoxEvidence.ps1'
+    Sdk          = 'scripts/devbox/Install-DevBoxDotnetSdk.ps1'
+    Language     = 'scripts/devbox/Install-DevBoxLanguage.ps1'
+    Locale       = 'scripts/devbox/Set-DevBoxLocale.ps1'
+    VisualStudio = 'scripts/devbox/Install-DevBoxVisualStudio.ps1'
+    HotReload    = 'scripts/devbox/Invoke-DevBoxHotReload.ps1'
 }
 $script:DevBoxBinFiles = [ordered]@{
     'Invoke-VsElevated.ps1' = 'scripts/devbox/Invoke-VsElevated.ps1'
@@ -2371,6 +2373,13 @@ $script:DevBoxChannels = @{
     'int.main'   = @{ ChannelId = 'VisualStudio.18.int.main'; InstallationPath = 'C:\Program Files\Microsoft Visual Studio\18\IntMain' }
     'IntPreview' = @{ ChannelId = 'VisualStudio.18.IntPreview'; InstallationPath = 'C:\Program Files\Microsoft Visual Studio\18\IntPreview' }
 }
+# Public Visual Studio (channel Release) is installed as SYSTEM in System-only runs; the
+# 1a spike installed 18.12.1 Enterprise this way in about 4 minutes.
+$script:DevBoxReleaseChannel = 'Release'
+$script:DevBoxPublicVsMinutes = 120
+$script:DevBoxPublicVsPollSeconds = 60
+$script:DevBoxPublicVsMaxStarts = 2
+$script:DevBoxHotReloadDefaultPort = 5199
 # Copilot CLI receives the prompt inside double quotes, so it must not contain any.
 $script:DevBoxPromptTemplate = 'You are running unattended on Dev Box {{BOX_NAME}}. runId={{RUN_ID}}. Your working directory is {{RUN_DIR}}. Read {{RUN_DIR}}\HANDOFF.md and execute it end to end without waiting for any user input, then write result.json as it describes.'
 $script:DevBoxSecretPatterns = [ordered]@{
@@ -2390,15 +2399,35 @@ function Assert-DevBoxModeRule {
 
     $playwright = Get-PropertyValue $Config 'playwright'
     $browser = Get-DevBoxSetting $playwright 'browser' 'msedge'
+    $visualStudio = Get-PropertyValue $Config 'visualStudio'
+    $channel = [string] (Get-PropertyValue $visualStudio 'channel')
     if ($browser -eq 'chromium') {
-        if (Get-PropertyValue $Config 'visualStudio') {
-            throw 'visualStudio is not allowed with playwright.browser chromium: the Visual Studio Installer must never run as SYSTEM on Dev Box (it fails with 1603 and leaves the instance incomplete). Use browser msedge, which installs in the signed-in user''s session.'
+        if ($visualStudio -and $channel -cne $script:DevBoxReleaseChannel) {
+            throw "visualStudio.channel '$channel' is not allowed with playwright.browser chromium: the Visual Studio Installer must never run as SYSTEM on Dev Box for internal channels (it cannot sign in to vsdrop, fails with 1603 and leaves the instance incomplete). Use channel $($script:DevBoxReleaseChannel) (public Visual Studio), or browser msedge, which installs in the signed-in user's session."
+        }
+        if ($visualStudio) {
+            foreach ($name in @('includeRecommended', 'minimumVersion', 'maxAttempts')) {
+                if ($null -ne (Get-PropertyValue $visualStudio $name)) {
+                    throw "visualStudio.$name is not supported yet with channel $($script:DevBoxReleaseChannel). Remove it."
+                }
+            }
         }
         if (Get-PropertyValue $Config 'copilotCli') {
             throw 'copilotCli is not used with playwright.browser chromium (System-only run). Remove it.'
         }
     }
     else {
+        if ($visualStudio -and $channel -ceq $script:DevBoxReleaseChannel) {
+            throw "visualStudio.channel $($script:DevBoxReleaseChannel) is only supported in System-only runs (playwright.browser chromium)."
+        }
+        foreach ($name in @('languagePacks', 'ifInstalled')) {
+            if ($visualStudio -and $null -ne (Get-PropertyValue $visualStudio $name)) {
+                throw "visualStudio.$name is only supported with channel $($script:DevBoxReleaseChannel)."
+            }
+        }
+        if (Get-PropertyValue $Config 'hotReload') {
+            throw 'hotReload is only supported with playwright.browser chromium (System-only run).'
+        }
         if (-not (Get-PropertyValue $Config 'copilotCli')) {
             throw 'copilotCli is required with playwright.browser msedge (user-session run).'
         }
@@ -2412,12 +2441,14 @@ function Assert-DevBoxModeRule {
 }
 
 function Assert-DevBoxConfig {
-    [CmdletBinding()]
-    param([Parameter(Mandatory)][string] $ConfigPath)
+    [CmdletBinding(DefaultParameterSetName = 'Path')]
+    param(
+        [Parameter(Mandatory, ParameterSetName = 'Path')][string] $ConfigPath,
+        [Parameter(Mandatory, ParameterSetName = 'Json')][string] $ConfigJson
+    )
 
-    $resolvedConfigPath = (Resolve-Path -LiteralPath $ConfigPath).Path
     $schemaPath = Join-Path $script:BundleRoot '.agency\devbox.schema.json'
-    $raw = Get-Content -LiteralPath $resolvedConfigPath -Raw
+    $raw = if ($PSCmdlet.ParameterSetName -ceq 'Json') { $ConfigJson } else { Get-Content -LiteralPath (Resolve-Path -LiteralPath $ConfigPath).Path -Raw }
 
     # Explicit mode rules (the schema enforces the same) run first, so a wrong mix gets a
     # clear message instead of the schema's conditional error.
@@ -2465,6 +2496,280 @@ function Assert-DevBoxConfig {
         throw 'devBox.pool is required when devBox.createIfMissing is true.'
     }
     return $config
+}
+
+function Assert-DevBoxBundleKey {
+    param(
+        [Parameter(Mandatory)][AllowNull()] $Object,
+        [Parameter(Mandatory)][string] $Where,
+        [Parameter(Mandatory)][AllowEmptyCollection()][string[]] $Allowed,
+        [AllowEmptyCollection()][string[]] $NotYet = @(),
+        [AllowEmptyCollection()][string[]] $Required = @()
+    )
+
+    if ($Object -isnot [pscustomobject]) {
+        throw "Bundle: $Where must be a JSON object."
+    }
+    foreach ($name in @($Object.PSObject.Properties.Name)) {
+        if ($NotYet -ccontains $name) {
+            throw "Bundle: $Where.$name is not supported yet. Remove it."
+        }
+        if ($Allowed -cnotcontains $name) {
+            throw "Bundle: unknown key '$name' in $Where."
+        }
+    }
+    foreach ($name in $Required) {
+        if ($null -eq (Get-PropertyValue $Object $name)) {
+            throw "Bundle: $Where.$name is required."
+        }
+    }
+}
+
+function Read-DevBoxBundleBlock {
+    param([Parameter(Mandatory)][string] $Path)
+
+    $lines = [System.IO.File]::ReadAllLines($Path)
+    $blocks = [System.Collections.Generic.List[object]]::new()
+    $fence = $null
+    $capture = $false
+    $start = 0
+    $buffer = $null
+    for ($index = 0; $index -lt $lines.Count; $index++) {
+        $line = $lines[$index]
+        if ($null -eq $fence) {
+            if ($line -match '^ {0,3}(`{3,}|~{3,})(.*)$') {
+                $fence = $Matches[1]
+                $info = $Matches[2].Trim()
+                $start = $index + 1
+                $capture = $info -ceq 'json akadevmon'
+                if (-not $capture -and $info -match 'akadevmon') {
+                    throw "Bundle line ${start}: the fenced block's info string is '$info'. Only blocks tagged exactly 'json akadevmon' are read."
+                }
+                $buffer = [System.Collections.Generic.List[string]]::new()
+            }
+            continue
+        }
+        $closing = $line.Trim()
+        if ($line -match '^ {0,3}(`{3,}|~{3,})\s*$' -and $closing[0] -ceq $fence[0] -and $closing.Length -ge $fence.Length) {
+            if ($capture) {
+                $blocks.Add([pscustomobject]@{ line = $start; text = ($buffer -join "`n") })
+            }
+            $fence = $null
+            continue
+        }
+        if ($capture) {
+            $buffer.Add($line)
+        }
+    }
+    if ($null -ne $fence) {
+        throw "Bundle line ${start}: the fenced block is not closed."
+    }
+    if ($blocks.Count -eq 0) {
+        throw "Bundle '$Path' has no 'json akadevmon' blocks."
+    }
+    return $blocks.ToArray()
+}
+
+function ConvertFrom-DevBoxBundle {
+    <#
+    .SYNOPSIS
+    Reads a bundle .md (fenced 'json akadevmon' blocks), validates it and compiles it to a
+    System-only Dev Box run configuration. Anything the product can't run yet fails clearly.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string] $Path)
+
+    $bundlePath = (Resolve-Path -LiteralPath $Path).Path
+    $merged = [ordered]@{}
+    $tests = [System.Collections.Generic.List[object]]::new()
+    foreach ($block in @(Read-DevBoxBundleBlock -Path $bundlePath)) {
+        try {
+            $fragment = $block.text | ConvertFrom-Json -Depth 20 -NoEnumerate -ErrorAction Stop
+        }
+        catch {
+            throw "Bundle line $($block.line): the block is not valid JSON: $($_.Exception.Message)"
+        }
+        if ($fragment -isnot [pscustomobject]) {
+            throw "Bundle line $($block.line): the block must be a JSON object."
+        }
+        foreach ($property in $fragment.PSObject.Properties) {
+            if ($property.Name -ceq 'test') {
+                $tests.Add([pscustomobject]@{ line = $block.line; value = $property.Value })
+                continue
+            }
+            if ($merged.Contains($property.Name)) {
+                throw "Bundle line $($block.line): '$($property.Name)' is already defined in an earlier block."
+            }
+            $merged[$property.Name] = $property.Value
+        }
+    }
+    $bundle = [pscustomobject] $merged
+    Assert-DevBoxBundleKey -Object $bundle -Where 'the bundle' -Allowed @('schemaVersion', 'machine', 'windows', 'sdks', 'visualStudio', 'run') `
+        -Required @('schemaVersion', 'machine')
+    $version = $bundle.schemaVersion
+    if (-not (($version -is [int] -or $version -is [long]) -and $version -eq 1)) {
+        throw 'Bundle: schemaVersion must be 1.'
+    }
+
+    $machine = $bundle.machine
+    Assert-DevBoxBundleKey -Object $machine -Where 'machine' -Allowed @('target', 'profile', 'devBox') -NotYet @('azureVm') -Required @('target', 'profile', 'devBox')
+    if ($machine.target -cne 'devbox') {
+        throw "Bundle: machine.target '$($machine.target)' is not supported yet; only devbox."
+    }
+    Assert-DevBoxBundleKey -Object $machine.devBox -Where 'machine.devBox' -Allowed @('name', 'createIfMissing') -NotYet @('pool', 'reset') -Required @('name')
+    if ($null -ne (Get-PropertyValue $machine.devBox 'createIfMissing') -and $machine.devBox.createIfMissing -ne $false) {
+        throw 'Bundle: machine.devBox.createIfMissing is not supported yet; the box must already exist.'
+    }
+
+    $profilePath = [System.IO.Path]::GetFullPath([string] $machine.profile, (Split-Path -Parent $bundlePath))
+    if (-not (Test-Path -LiteralPath $profilePath -PathType Leaf)) {
+        throw "Bundle: machine.profile '$($machine.profile)' was not found (resolved to '$profilePath')."
+    }
+    try {
+        $profileConfig = Get-Content -LiteralPath $profilePath -Raw | ConvertFrom-Json -Depth 20 -NoEnumerate -ErrorAction Stop
+    }
+    catch {
+        throw "Bundle: profile '$profilePath' is not valid JSON: $($_.Exception.Message)"
+    }
+    Assert-DevBoxBundleKey -Object $profileConfig -Where 'the profile' -Allowed @('$schema', 'tenantId', 'devCenter') -Required @('tenantId', 'devCenter')
+
+    $config = [ordered]@{
+        schemaVersion = 1
+        target        = 'devbox'
+        tenantId      = $profileConfig.tenantId
+        devCenter     = $profileConfig.devCenter
+        devBox        = [ordered]@{ name = $machine.devBox.name; createIfMissing = $false }
+    }
+
+    $windows = Get-PropertyValue $bundle 'windows'
+    if ($null -ne $windows) {
+        Assert-DevBoxBundleKey -Object $windows -Where 'windows' -Allowed @('displayLanguage', 'regionalFormat', 'systemLocale', 'timeZone') `
+            -NotYet @('version', 'architecture', 'inputMethods') -Required @('displayLanguage')
+    }
+
+    $sdks = Get-PropertyValue $bundle 'sdks'
+    $dotnetSdks = $null
+    if ($null -ne $sdks) {
+        Assert-DevBoxBundleKey -Object $sdks -Where 'sdks' -Allowed @('dotnet') -NotYet @('windowsSdk') -Required @('dotnet')
+        $dotnetSdks = @($sdks.dotnet)
+        foreach ($sdk in $dotnetSdks) {
+            Assert-DevBoxBundleKey -Object $sdk -Where 'sdks.dotnet[]' -Allowed @('channel', 'version', 'sha512') -NotYet @('quality') -Required @('channel', 'version')
+        }
+    }
+
+    $visualStudio = Get-PropertyValue $bundle 'visualStudio'
+    if ($null -ne $visualStudio) {
+        Assert-DevBoxBundleKey -Object $visualStudio -Where 'visualStudio' `
+            -Allowed @('majorVersion', 'channel', 'version', 'edition', 'workloads', 'components', 'languagePacks', 'ifInstalled') `
+            -NotYet @('includeRecommended', 'minimumVersion', 'maxAttempts') -Required @('majorVersion', 'channel', 'edition', 'workloads')
+        if ($visualStudio.channel -cin @('int.main', 'IntPreview')) {
+            throw "Bundle: visualStudio.channel '$($visualStudio.channel)' is not supported yet. Internal channels need a vsdrop sign-in, which fails as SYSTEM on Dev Box; use channel Release (public Visual Studio)."
+        }
+        $vsVersion = Get-PropertyValue $visualStudio 'version'
+        if ($null -ne $vsVersion -and $vsVersion -cne 'latest') {
+            throw "Bundle: visualStudio.version '$vsVersion' is not supported yet; only 'latest' (the channel's current release, pinned by the plan hash)."
+        }
+        $visualStudio = $visualStudio | Select-Object -Property * -ExcludeProperty version
+    }
+
+    $smoke = $null
+    $hotReload = $null
+    $ids = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $notYetTestKeys = @('source', 'projectPath', 'settingsPath', 'filter', 'evidence', 'timeoutMinutes', 'expect')
+    foreach ($entry in $tests) {
+        $test = $entry.value
+        $where = "test (line $($entry.line))"
+        if ($test -isnot [pscustomobject]) {
+            throw "Bundle: $where must be a JSON object."
+        }
+        $kind = [string] (Get-PropertyValue $test 'kind')
+        switch -CaseSensitive ($kind) {
+            'playwright-smoke' {
+                Assert-DevBoxBundleKey -Object $test -Where $where -Allowed @('id', 'kind', 'browser', 'headless', 'url', 'nugetSources') -NotYet $notYetTestKeys -Required @('id')
+                if ($smoke -or $tests.IndexOf($entry) -ne 0) {
+                    throw "Bundle: $where. A bundle needs exactly one playwright-smoke test, listed first."
+                }
+                $browser = Get-PropertyValue $test 'browser'
+                if ($null -ne $browser -and $browser -cne 'chromium') {
+                    throw "Bundle: $where.browser '$browser' is not supported yet; only chromium (Playwright's bundled browser, which runs as SYSTEM). Edge needs a signed-in user."
+                }
+                $smoke = $test
+            }
+            'dotnet-watch-hot-reload' {
+                Assert-DevBoxBundleKey -Object $test -Where $where -Allowed @('id', 'kind', 'port') -NotYet $notYetTestKeys -Required @('id')
+                if ($hotReload) {
+                    throw "Bundle: $where. Only one dotnet-watch-hot-reload test is supported."
+                }
+                $hotReload = $test
+            }
+            { $_ -cin @('dotnet-test', 'agent') } {
+                throw "Bundle: $where kind '$kind' is not supported yet. Supported kinds: playwright-smoke, dotnet-watch-hot-reload."
+            }
+            default {
+                throw "Bundle: $where has unknown kind '$kind'. Supported kinds: playwright-smoke, dotnet-watch-hot-reload."
+            }
+        }
+        $id = [string] $test.id
+        if ($id -cnotmatch '^[a-z][a-z0-9-]{0,30}$') {
+            throw "Bundle: $where id '$id' must match ^[a-z][a-z0-9-]{0,30}$."
+        }
+        if (-not $ids.Add($id)) {
+            throw "Bundle: test id '$id' is used twice."
+        }
+    }
+    if (-not $smoke) {
+        throw 'Bundle: a playwright-smoke test is required (listed first): the System-only run always builds and runs it.'
+    }
+
+    $playwright = [ordered]@{ smokeUrl = [string] (Get-DevBoxSetting $smoke 'url' 'https://playwright.dev'); browser = 'chromium' }
+    $headless = Get-PropertyValue $smoke 'headless'
+    if ($null -ne $headless) {
+        $playwright.headless = $headless
+    }
+    if ($null -ne (Get-PropertyValue $smoke 'nugetSources')) {
+        # Indexed directly: a one-element array returned from a function would be unrolled to a string.
+        $playwright.nugetSources = @($smoke.nugetSources)
+    }
+    $config.playwright = $playwright
+    if ($dotnetSdks) {
+        $config.dotnetSdks = $dotnetSdks
+    }
+    if ($windows) {
+        $config.windows = $windows
+    }
+    if ($visualStudio) {
+        $config.visualStudio = $visualStudio
+    }
+    if ($hotReload) {
+        $config.hotReload = [ordered]@{ port = Get-DevBoxSetting $hotReload 'port' $script:DevBoxHotReloadDefaultPort }
+    }
+
+    $run = Get-PropertyValue $bundle 'run'
+    if ($null -ne $run) {
+        Assert-DevBoxBundleKey -Object $run -Where 'run' -Allowed @('afterRun', 'taskMinutes', 'secretScan') -NotYet @('timeoutMinutes', 'vsMaxAttempts', 'evidence')
+        $afterRun = Get-PropertyValue $run 'afterRun'
+        if ($null -ne $afterRun -and $afterRun -cne 'keep') {
+            throw "Bundle: run.afterRun '$afterRun' is not supported yet; only keep (the box is left running)."
+        }
+        $secretScan = Get-PropertyValue $run 'secretScan'
+        if ($null -ne $secretScan -and $secretScan -ne $true) {
+            throw 'Bundle: run.secretScan can only be true; the evidence is always scanned for secrets.'
+        }
+        $taskMinutes = Get-PropertyValue $run 'taskMinutes'
+        if ($null -ne $taskMinutes) {
+            $config.timeouts = [ordered]@{ taskMinutes = $taskMinutes }
+        }
+    }
+
+    $configJson = [pscustomobject] $config | ConvertTo-Json -Depth 20
+    $compiled = Assert-DevBoxConfig -ConfigJson $configJson
+    [pscustomobject]@{
+        Path        = $bundlePath
+        ProfilePath = $profilePath
+        Config      = $compiled
+        ConfigJson  = $configJson
+        Tests       = @(@($smoke, $hotReload) | Where-Object { $_ } | ForEach-Object { [pscustomobject]@{ id = $_.id; kind = $_.kind } })
+    }
 }
 
 function Get-DevBoxSetting {
@@ -2524,7 +2829,9 @@ function Get-DevBoxScriptKey {
     param(
         [Parameter(Mandatory)][ValidateSet('user', 'system')][string] $Mode,
         [bool] $Sdk,
-        [bool] $Windows
+        [bool] $Windows,
+        [bool] $VisualStudio,
+        [bool] $HotReload
     )
 
     $keys = if ($Mode -ceq 'system') { @('Initialize', 'Write', 'Smoke', 'Complete', 'Read') } else { @('Initialize', 'Write', 'Start', 'Status', 'Complete', 'Read') }
@@ -2533,6 +2840,12 @@ function Get-DevBoxScriptKey {
     }
     if ($Windows) {
         $keys += @('Language', 'Locale')
+    }
+    if ($VisualStudio -and $Mode -ceq 'system') {
+        $keys += 'VisualStudio'
+    }
+    if ($HotReload) {
+        $keys += 'HotReload'
     }
     return @($script:DevBoxSystemScripts.Keys | Where-Object { $keys -ccontains $_ })
 }
@@ -3329,6 +3642,105 @@ function Get-ChannelManifestBuildVersion {
     return $version
 }
 
+function Read-HttpsBytes {
+    param(
+        [Parameter(Mandatory)][ValidatePattern('^https://download\.visualstudio\.microsoft\.com/', Options = 'None')][string] $Uri,
+        [Parameter(Mandatory)][long] $MaxBytes
+    )
+
+    $client = [System.Net.Http.HttpClient]::new()
+    $client.Timeout = [TimeSpan]::FromMinutes(5)
+    try {
+        $response = $client.Send([System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Get, $Uri),
+            [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead)
+        try {
+            if (-not $response.IsSuccessStatusCode) {
+                throw "'$Uri' returned HTTP $([int] $response.StatusCode)."
+            }
+            $stream = $response.Content.ReadAsStream()
+            $buffer = [System.IO.MemoryStream]::new()
+            try {
+                $chunk = [byte[]]::new(81920)
+                while (($read = $stream.Read($chunk, 0, $chunk.Length)) -gt 0) {
+                    if ($buffer.Length + $read -gt $MaxBytes) {
+                        throw "'$Uri' is larger than $($MaxBytes / 1MB) MB."
+                    }
+                    $buffer.Write($chunk, 0, $read)
+                }
+                return , $buffer.ToArray()
+            }
+            finally {
+                $buffer.Dispose()
+                $stream.Dispose()
+            }
+        }
+        finally {
+            $response.Dispose()
+        }
+    }
+    finally {
+        $client.Dispose()
+    }
+}
+
+function Get-DevBoxPublicVsBootstrapper {
+    <#
+    .SYNOPSIS
+    Pins today's public Visual Studio bootstrapper: follows aka.ms/vs/<major>/stable, downloads
+    the file, checks its SHA-256 (part of the download URL) and Microsoft Authenticode signature,
+    and reads the release's build from the public channel manifest.
+    #>
+    param(
+        [Parameter(Mandatory)][int] $MajorVersion,
+        [Parameter(Mandatory)][ValidateSet('Enterprise', 'Professional', 'Community')][string] $Edition
+    )
+
+    $url = Get-HttpRedirectLocation -Uri "https://aka.ms/vs/$MajorVersion/stable/vs_$($Edition.ToLowerInvariant()).exe"
+    if ($url -notmatch "^https://download\.visualstudio\.microsoft\.com/download/pr/[0-9a-f-]{36}/([0-9a-f]{64})/vs_$Edition\.exe$") {
+        throw "The public Visual Studio $MajorVersion $Edition bootstrapper link points to an unexpected URL: $url"
+    }
+    $expected = $Matches[1].ToLowerInvariant()
+    $bytes = Read-HttpsBytes -Uri $url -MaxBytes 64MB
+    $sha256 = [Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()
+    if ($sha256 -cne $expected) {
+        throw "The Visual Studio bootstrapper's SHA-256 $sha256 does not match its download URL ($expected)."
+    }
+    $file = Join-Path ([System.IO.Path]::GetTempPath()) "akadevmon-vs-$([guid]::NewGuid().ToString('N')).exe"
+    try {
+        [System.IO.File]::WriteAllBytes($file, $bytes)
+        $signature = Get-AuthenticodeSignature -LiteralPath $file
+        $signer = if ($signature.SignerCertificate) { [string] $signature.SignerCertificate.Subject } else { '' }
+        if ($signature.Status -ne 'Valid' -or $signer -notmatch '(^|, )O=Microsoft Corporation(,|$)') {
+            throw "The Visual Studio bootstrapper is not validly signed by Microsoft (status $($signature.Status), signer '$signer')."
+        }
+        $fileVersion = [string] (Get-Item -LiteralPath $file).VersionInfo.FileVersion
+    }
+    finally {
+        Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
+    }
+
+    $manifestUrl = Get-HttpRedirectLocation -Uri "https://aka.ms/vs/$MajorVersion/stable/channel"
+    $manifestBytes = Read-HttpsBytes -Uri $manifestUrl -MaxBytes 16MB
+    $build = Get-ChannelManifestBuildVersion -Bytes $manifestBytes -MajorVersion $MajorVersion
+    $display = $null
+    try {
+        $info = (ConvertFrom-DevBoxBytes -Bytes $manifestBytes | ConvertFrom-Json -Depth 100).info
+        $display = [string] (Get-PropertyValue $info 'productDisplayVersion')
+    }
+    catch {
+        $display = $null
+    }
+    [pscustomobject]@{
+        bootstrapperUrl       = $url
+        bootstrapperSha256    = $sha256
+        bootstrapperSigner    = $signer
+        bootstrapperVersion   = $fileVersion
+        channelManifest       = $manifestUrl
+        channelBuild          = $build
+        channelDisplayVersion = $display
+    }
+}
+
 function Resolve-DevBoxVisualStudioTarget {
     [CmdletBinding()]
     param(
@@ -3339,6 +3751,25 @@ function Resolve-DevBoxVisualStudioTarget {
     $visualStudio = Get-PropertyValue $Config 'visualStudio'
     if ($null -eq $visualStudio) {
         return $null
+    }
+    if ([string] $visualStudio.channel -ceq $script:DevBoxReleaseChannel) {
+        if ($Offline) {
+            throw "visualStudio.channel $($script:DevBoxReleaseChannel) can only be planned online: the plan pins today's public bootstrapper (URL, SHA-256 and signature)."
+        }
+        $public = Get-DevBoxPublicVsBootstrapper -MajorVersion ([int] $visualStudio.majorVersion) -Edition ([string] $visualStudio.edition)
+        return [pscustomobject]@{
+            minimumVersion        = $null
+            source                = 'public'
+            channelManifest       = $public.channelManifest
+            dropCommit            = $null
+            dropId                = $null
+            bootstrapperUrl       = $public.bootstrapperUrl
+            bootstrapperSha256    = $public.bootstrapperSha256
+            bootstrapperSigner    = $public.bootstrapperSigner
+            bootstrapperVersion   = $public.bootstrapperVersion
+            channelBuild          = $public.channelBuild
+            channelDisplayVersion = $public.channelDisplayVersion
+        }
     }
     $minimum = [string] (Get-DevBoxSetting $visualStudio 'minimumVersion' 'latest')
     if ($minimum -cne 'latest') {
@@ -3625,6 +4056,43 @@ function Get-DevBoxSmokeArgument {
     }
 }
 
+function Get-DevBoxVisualStudioArgument {
+    param(
+        [Parameter(Mandatory)][pscustomobject] $Plan,
+        [Parameter(Mandatory)][string] $RunId,
+        [Parameter(Mandatory)][ValidateSet('start', 'status')][string] $Action
+    )
+
+    $visualStudio = $Plan.visualStudio
+    [ordered]@{
+        Action    = $Action
+        RunId     = $RunId
+        Edition   = [string] $visualStudio.edition
+        UrlBase64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes([string] $visualStudio.bootstrapperUrl))
+        Sha256    = [string] $visualStudio.bootstrapperSha256
+        Add       = @($visualStudio.components) -join ','
+        Languages = @($visualStudio.languagePacks) -join ','
+    }
+}
+
+function Get-DevBoxHotReloadArgument {
+    param(
+        [Parameter(Mandatory)][pscustomobject] $Plan,
+        [Parameter(Mandatory)][object[]] $Files,
+        [Parameter(Mandatory)][string] $RunId
+    )
+
+    $nuget = @($Files | Where-Object { $_.Destination -ceq 'run' -and $_.Name -ceq 'smoke/nuget.config' })
+    if ($nuget.Count -ne 1) {
+        throw 'The run files have no smoke/nuget.config for the hot reload test.'
+    }
+    [ordered]@{
+        RunId       = $RunId
+        Port        = [string] $Plan.hotReload.port
+        NugetSha256 = [string] $nuget[0].Sha256
+    }
+}
+
 function Get-DevBoxLocaleArgument {
     param(
         [Parameter(Mandatory)][pscustomobject] $Plan,
@@ -3698,9 +4166,18 @@ function New-DevBoxPlan {
     }
     $playwright = Get-DevBoxPlaywrightSetting -Config $Config
     $windows = Get-DevBoxWindowsSetting -Config $Config
-    if ($isSystem -and $visualStudioConfig) {
-        throw 'The Visual Studio Installer must never run as SYSTEM on Dev Box; a System-only plan cannot include visualStudio.'
+    $isPublicVs = $visualStudioConfig -and [string] $visualStudioConfig.channel -ceq $script:DevBoxReleaseChannel
+    if ($isSystem -and $visualStudioConfig -and -not $isPublicVs) {
+        throw "The Visual Studio Installer must never run as SYSTEM on Dev Box for internal channels; a System-only plan can only include visualStudio channel $($script:DevBoxReleaseChannel)."
     }
+    if (-not $isSystem -and $isPublicVs) {
+        throw "visualStudio channel $($script:DevBoxReleaseChannel) is only supported in System-only plans."
+    }
+    $hotReloadConfig = Get-PropertyValue $Config 'hotReload'
+    if ($hotReloadConfig -and -not $isSystem) {
+        throw 'hotReload is only supported in System-only plans.'
+    }
+    $hotReload = if ($hotReloadConfig) { [ordered]@{ port = [int] $hotReloadConfig.port } } else { $null }
 
     $sdkConfig = @(@(Get-PropertyValue $Config 'dotnetSdks') | Where-Object { $_ })
     $sdks = [System.Collections.Generic.List[object]]::new()
@@ -3729,26 +4206,56 @@ function New-DevBoxPlan {
         $edition = [string] $visualStudioConfig.edition
         $components = [string[]] @(@($visualStudioConfig.workloads) + @(Get-DevBoxSetting $visualStudioConfig 'components' @()) |
                 ForEach-Object { [string] $_ })
-        $visualStudio = [ordered]@{
-            majorVersion         = [int] $visualStudioConfig.majorVersion
-            channel              = $channel
-            channelId            = $script:DevBoxChannels[$channel].ChannelId
-            edition              = $edition
-            productId            = "Microsoft.VisualStudio.Product.$edition"
-            installationPath     = $script:DevBoxChannels[$channel].InstallationPath
-            components           = $components
-            includeRecommended   = [bool] (Get-DevBoxSetting $visualStudioConfig 'includeRecommended' $false)
-            maxAttempts          = [int] (Get-DevBoxSetting $visualStudioConfig 'maxAttempts' 2)
-            minimumVersion       = [string] $VisualStudioTarget.minimumVersion
-            minimumVersionSource = [string] $VisualStudioTarget.source
-            channelManifest      = $VisualStudioTarget.channelManifest
-            dropCommit           = $VisualStudioTarget.dropCommit
-            dropId               = $VisualStudioTarget.dropId
+        if ($isPublicVs) {
+            $majorVersion = [int] $visualStudioConfig.majorVersion
+            if ([string] $VisualStudioTarget.source -cne 'public' -or
+                [string] $VisualStudioTarget.bootstrapperUrl -cnotmatch "^https://download\.visualstudio\.microsoft\.com/download/pr/[0-9a-f-]{36}/([0-9a-f]{64})/vs_$edition\.exe$" -or
+                [string] $VisualStudioTarget.bootstrapperSha256 -cne $Matches[1] -or
+                [string] $VisualStudioTarget.channelBuild -cnotmatch "^$majorVersion\.\d{1,5}\.\d{1,6}\.\d{1,6}$") {
+                throw 'The resolved public Visual Studio bootstrapper does not match the configuration.'
+            }
+            $visualStudio = [ordered]@{
+                majorVersion          = $majorVersion
+                channel               = $channel
+                channelId             = "VisualStudio.$majorVersion.$channel"
+                edition               = $edition
+                productId             = "Microsoft.VisualStudio.Product.$edition"
+                installationPath      = "C:\Program Files\Microsoft Visual Studio\$majorVersion\$edition"
+                components            = $components
+                languagePacks         = [string[]] @(Get-DevBoxSetting $visualStudioConfig 'languagePacks' @('en-US') | ForEach-Object { [string] $_ })
+                ifInstalled           = [string] (Get-DevBoxSetting $visualStudioConfig 'ifInstalled' 'keep')
+                bootstrapperUrl       = [string] $VisualStudioTarget.bootstrapperUrl
+                bootstrapperSha256    = [string] $VisualStudioTarget.bootstrapperSha256
+                bootstrapperSigner    = [string] $VisualStudioTarget.bootstrapperSigner
+                bootstrapperVersion   = [string] $VisualStudioTarget.bootstrapperVersion
+                channelManifest       = [string] $VisualStudioTarget.channelManifest
+                channelBuild          = [string] $VisualStudioTarget.channelBuild
+                channelDisplayVersion = [string] $VisualStudioTarget.channelDisplayVersion
+            }
+        }
+        else {
+            $visualStudio = [ordered]@{
+                majorVersion         = [int] $visualStudioConfig.majorVersion
+                channel              = $channel
+                channelId            = $script:DevBoxChannels[$channel].ChannelId
+                edition              = $edition
+                productId            = "Microsoft.VisualStudio.Product.$edition"
+                installationPath     = $script:DevBoxChannels[$channel].InstallationPath
+                components           = $components
+                includeRecommended   = [bool] (Get-DevBoxSetting $visualStudioConfig 'includeRecommended' $false)
+                maxAttempts          = [int] (Get-DevBoxSetting $visualStudioConfig 'maxAttempts' 2)
+                minimumVersion       = [string] $VisualStudioTarget.minimumVersion
+                minimumVersionSource = [string] $VisualStudioTarget.source
+                channelManifest      = $VisualStudioTarget.channelManifest
+                dropCommit           = $VisualStudioTarget.dropCommit
+                dropId               = $VisualStudioTarget.dropId
+            }
         }
     }
 
     $artifacts = [System.Collections.Generic.List[object]]::new()
-    foreach ($key in (Get-DevBoxScriptKey -Mode $mode -Sdk ($dotnetSdks.Count -gt 0) -Windows ($null -ne $windows))) {
+    foreach ($key in (Get-DevBoxScriptKey -Mode $mode -Sdk ($dotnetSdks.Count -gt 0) -Windows ($null -ne $windows) `
+                -VisualStudio ($null -ne $visualStudio) -HotReload ($null -ne $hotReload))) {
         $record = Get-ArtifactRecord -RelativePath $script:DevBoxSystemScripts[$key]
         Assert-DevBoxScriptText -Text (Get-Content -LiteralPath (Join-Path $script:BundleRoot $record.path) -Raw) -Name $record.path
         $artifacts.Add([pscustomobject][ordered]@{ role = 'system'; name = $key; path = $record.path; sha256 = $record.sha256 })
@@ -3779,6 +4286,7 @@ function New-DevBoxPlan {
         playwright    = [pscustomobject] $playwright
         dotnetSdks    = @($dotnetSdks | ForEach-Object { [pscustomobject] $_ })
         windows       = if ($windows) { [pscustomobject] $windows } else { $null }
+        hotReload     = if ($hotReload) { [pscustomobject] $hotReload } else { $null }
         timeouts      = [pscustomobject] $timeouts
         artifacts     = $artifacts.ToArray()
         handoffSha256 = $null
@@ -3802,6 +4310,16 @@ function New-DevBoxPlan {
     if ($isSystem) {
         $null = ConvertTo-DevBoxCommand -ScriptText (Get-DevBoxScriptText -Contents $contents -Key 'Smoke') -Name 'smoke' `
             -Arguments (Get-DevBoxSmokeArgument -Plan $plan -Files $sampleFiles -RunId $sampleRunId)
+        if ($visualStudio) {
+            foreach ($action in @('start', 'status')) {
+                $null = ConvertTo-DevBoxCommand -ScriptText (Get-DevBoxScriptText -Contents $contents -Key 'VisualStudio') -Name "visual studio $action" `
+                    -Arguments (Get-DevBoxVisualStudioArgument -Plan $plan -RunId $sampleRunId -Action $action)
+            }
+        }
+        if ($hotReload) {
+            $null = ConvertTo-DevBoxCommand -ScriptText (Get-DevBoxScriptText -Contents $contents -Key 'HotReload') -Name 'hot reload' `
+                -Arguments (Get-DevBoxHotReloadArgument -Plan $plan -Files $sampleFiles -RunId $sampleRunId)
+        }
     }
     else {
         $null = ConvertTo-DevBoxCommand -ScriptText (Get-DevBoxScriptText -Contents $contents -Key 'Start') -Name 'start' `
@@ -3841,12 +4359,18 @@ function New-DevBoxPlan {
     foreach ($sdk in $dotnetSdks) {
         $steps.Add("System task: install .NET SDK $($sdk.version) from builds.dotnet.microsoft.com if it is missing, checked against SHA-512 $($sdk.sha512)")
     }
+    if ($isSystem -and $visualStudio) {
+        $steps.Add("System tasks: in a detached SYSTEM scheduled task, download the public Visual Studio bootstrapper $($visualStudio.bootstrapperVersion) from $($visualStudio.bootstrapperUrl), check its SHA-256 $($visualStudio.bootstrapperSha256) and Microsoft signature again, and install $($visualStudio.channelId) $($visualStudio.edition) (today $($visualStudio.channelDisplayVersion), build $($visualStudio.channelBuild)) with $(@($visualStudio.components) -join ', ') and languages $(@($visualStudio.languagePacks) -join ', ') as a new instance in $($visualStudio.installationPath); poll every $($script:DevBoxPublicVsPollSeconds) seconds. An instance there that already has all of it is kept; other instances are never touched")
+    }
     $pin = if ($dotnetSdks.Count -gt 0) { ", global.json pinning .NET SDK $($dotnetSdks[0].version)" } else { '' }
     $sources = "nuget.config with only $(@($playwright.nugetSources) -join ', ')"
     $view = if ($playwright.headless) { 'headless' } else { 'headed' }
     if ($isSystem) {
         $steps.Add("System task: stage the smoke project ($sources$pin), each file checked against its SHA-256")
         $steps.Add("System task: build the smoke project, install Playwright's bundled Chromium and run a $view smoke test of $($playwright.smokeUrl) as SYSTEM")
+        if ($hotReload) {
+            $steps.Add("System task: create a minimal ASP.NET Core app, run it under dotnet watch as SYSTEM on 127.0.0.1:$($hotReload.port), change its source and check that the response changes while the process stays the same; then stop it and free the port")
+        }
         $steps.Add('System task: record the facts and zip the evidence')
     }
     else {
@@ -3867,6 +4391,7 @@ function New-DevBoxPlan {
     if ($visualStudio) { $verified += 'Visual Studio' }
     if ($dotnetSdks.Count -gt 0) { $verified += 'the .NET SDK' }
     if ($windows) { $verified += 'the Windows language settings' }
+    if ($hotReload) { $verified += 'hot reload' }
     $steps.Add("Host: verify $($verified -join ', '), the Playwright artifacts and scan the evidence for tokens")
     $plan.steps = $steps.ToArray()
 
@@ -3879,6 +4404,13 @@ function New-DevBoxPlan {
         }
         if ($windows) {
             $warnings.Add("The Windows step changes machine-wide language settings and restarts the box. Profiles that already exist on the box keep their own settings. That the first sign-in shows a $($windows.displayLanguage) UI is not verified yet.")
+        }
+        if ($visualStudio) {
+            $warnings.Add("Public Visual Studio as SYSTEM is proven for a new instance only (18.12.1 Enterprise in about 4 minutes). An instance at $($visualStudio.installationPath) that already has the requested workloads, components and languages is kept as it is and never updated; one that lacks any of them fails the run, because modifying is not supported yet. Other instances, such as the image's IntPreview, are never touched.")
+            $warnings.Add("The plan pins today's public bootstrapper, not a Visual Studio build: the bootstrapper installs the channel's current release when it runs. A new public release changes the bootstrapper's URL and SHA-256, so a new plan gets a new hash that needs a new approval.")
+        }
+        if ($hotReload) {
+            $warnings.Add('Hot reload is dotnet watch as SYSTEM. Visual Studio IDE hot reload needs devenv in a signed-in session and is not tested.')
         }
     }
     else {
@@ -3904,6 +4436,7 @@ function New-DevBoxPlan {
         playwright    = $playwright
         dotnetSdks    = $dotnetSdks
         windows       = $windows
+        hotReload     = $hotReload
         timeouts      = $timeouts
         artifacts     = @($plan.artifacts | ForEach-Object { [ordered]@{ role = $_.role; name = $_.name; path = $_.path; sha256 = $_.sha256 } })
         handoffSha256 = $plan.handoffSha256
@@ -4045,6 +4578,146 @@ function Test-UiLanguageMatch {
     return [bool] $first -and ($first -ceq $Expected -or $first -ceq $Expected.Split('-')[0])
 }
 
+function Test-DevBoxPublicVsEvidence {
+    param(
+        [Parameter(Mandatory)][pscustomobject] $Plan,
+        [Parameter(Mandatory)][string] $EvidenceDirectory,
+        [Parameter(Mandatory)][string] $RunId,
+        [AllowNull()][pscustomobject] $HostFacts
+    )
+
+    # vswhere-all.json and vswhere-requires.json come from the Complete task; vs-install.json
+    # from the Visual Studio task. Both run as SYSTEM.
+    $visualStudio = $Plan.visualStudio
+    $instances = @(Read-DevBoxJsonFile -Path (Join-Path $EvidenceDirectory 'system\vswhere-all.json') | ForEach-Object { $_ } | Where-Object { $_ })
+    $target = @($instances | Where-Object {
+            [string] (Get-PropertyValue $_ 'installationPath') -ieq $visualStudio.installationPath -and
+            [string] (Get-PropertyValue $_ 'channelId') -ceq $visualStudio.channelId -and
+            [string] (Get-PropertyValue $_ 'productId') -ceq $visualStudio.productId
+        }) | Select-Object -First 1
+    $installed = [string] (Get-PropertyValue $target 'installationVersion')
+    $usable = $null -ne $target -and (Get-PropertyValue $target 'isComplete') -eq $true -and (Get-PropertyValue $target 'isLaunchable') -eq $true
+    $detail = if ($target) {
+        "$($visualStudio.channelId) $($visualStudio.edition) $installed at $($visualStudio.installationPath): complete $(Get-PropertyValue $target 'isComplete'), launchable $(Get-PropertyValue $target 'isLaunchable'). The channel was at $($visualStudio.channelBuild) ($($visualStudio.channelDisplayVersion)) when the plan was made."
+    }
+    else {
+        "No $($visualStudio.channelId) $($visualStudio.productId) instance at $($visualStudio.installationPath)."
+    }
+    New-DevBoxCheck -Name 'visual-studio' -Passed $usable -Detail $detail
+
+    $required = @(Read-DevBoxJsonFile -Path (Join-Path $EvidenceDirectory 'system\vswhere-requires.json') | ForEach-Object { $_ } | Where-Object { $_ })
+    $hasComponents = @($required | Where-Object {
+            [string] (Get-PropertyValue $_ 'channelId') -ceq $visualStudio.channelId -and
+            [string] (Get-PropertyValue $_ 'installationPath') -ieq $visualStudio.installationPath
+        }).Count -gt 0
+    New-DevBoxCheck -Name 'visual-studio-components' -Passed $hasComponents `
+        -Detail "vswhere -requires $(@($visualStudio.components) -join ' ') $(if ($hasComponents) { 'matches' } else { 'does not match' }) the instance."
+
+    $install = Read-DevBoxJsonFile -Path (Join-Path $EvidenceDirectory 'system\vs-install.json')
+    if ($null -eq $install -or (Get-PropertyValue $install 'schemaVersion') -ne 1 -or [string] (Get-PropertyValue $install 'runId') -cne $RunId -or
+        [string] (Get-PropertyValue $install 'bootstrapperSha256') -cne $visualStudio.bootstrapperSha256) {
+        $install = $null
+    }
+    $state = [string] (Get-PropertyValue $install 'state')
+    $exitCode = Get-PropertyValue $install 'exitCode'
+    $seenState = [string] (Get-PropertyValue (Get-PropertyValue $HostFacts 'visualStudio') 'state')
+    $hits = Get-PropertyValue $install 'logHits'
+    $installPassed = $false
+    if ($null -eq $install) {
+        $installDetail = 'system/vs-install.json is missing, invalid, for another run or for another bootstrapper.'
+    }
+    elseif ($state -ceq 'present') {
+        $installPassed = $seenState -ceq 'present'
+        $installDetail = "An instance with every requested workload, component and language was already at the path; it was kept and not updated (ifInstalled keep). The host saw '$seenState'."
+    }
+    elseif ($state -ceq 'done') {
+        $parsed = $null
+        $current = [version]::TryParse($installed, [ref] $parsed) -and $parsed -ge [version] $visualStudio.channelBuild
+        $installPassed = (Test-JsonInteger $exitCode) -and @(0, 3010) -contains $exitCode -and $seenState -ceq 'done' -and $current
+        $installDetail = "Installed by the pinned bootstrapper: exit code $exitCode in $(Get-PropertyValue $install 'seconds') s; version $installed, the plan's channel build $($visualStudio.channelBuild). The host saw '$seenState'."
+        if ($hits) {
+            $installDetail += " Installer log matches (informational): IMDS $(Get-PropertyValue $hits 'imds'), vsdrop $(Get-PropertyValue $hits 'vsdrop'), auth failures $(Get-PropertyValue $hits 'authFail'), channel manifest $(Get-PropertyValue $hits 'manifest')."
+        }
+    }
+    else {
+        $installDetail = "The Visual Studio task reported state '$state'."
+    }
+    New-DevBoxCheck -Name 'visual-studio-install' -Passed $installPassed -Detail $installDetail
+
+    $languages = @(Get-PropertyValue (Get-PropertyValue $install 'target') 'languages' | Where-Object { $_ } | ForEach-Object { [string] $_ })
+    $missingLanguages = @(@($visualStudio.languagePacks) | Where-Object { $languages -notcontains $_ })
+    New-DevBoxCheck -Name 'visual-studio-languages' -Passed ($null -ne $install -and $missingLanguages.Count -eq 0) `
+        -Detail "Requested $(@($visualStudio.languagePacks) -join ', '); the instance has $(if ($languages.Count) { $languages -join ', ' } else { 'none recorded' })."
+
+    # Every other instance seen before the step must still be there, unchanged.
+    $others = @(Get-PropertyValue $install 'othersBefore' | Where-Object { $_ })
+    $changed = [System.Collections.Generic.List[string]]::new()
+    foreach ($other in $others) {
+        $id = [string] (Get-PropertyValue $other 'instanceId')
+        $now = @($instances | Where-Object { [string] (Get-PropertyValue $_ 'instanceId') -ceq $id }) | Select-Object -First 1
+        if (-not $now) {
+            $changed.Add("$id is gone")
+            continue
+        }
+        foreach ($pair in @(@('version', 'installationVersion'), @('complete', 'isComplete'), @('launchable', 'isLaunchable'))) {
+            $before = [string] (Get-PropertyValue $other $pair[0])
+            $after = [string] (Get-PropertyValue $now $pair[1])
+            if ($before -cne $after) {
+                $changed.Add("$id $($pair[0]) $before -> $after")
+            }
+        }
+    }
+    $othersDetail = if ($changed.Count -gt 0) { "Changed: $($changed -join '; ')." }
+    elseif ($others.Count -gt 0) { "Unchanged: $(@($others | ForEach-Object { "$(Get-PropertyValue $_ 'version') at $(Get-PropertyValue $_ 'path')" }) -join '; ')." }
+    else { 'There were no other instances.' }
+    New-DevBoxCheck -Name 'visual-studio-others' -Passed ($null -ne $install -and $changed.Count -eq 0) -Detail $othersDetail
+}
+
+function Test-DevBoxHotReloadEvidence {
+    param(
+        [Parameter(Mandatory)][pscustomobject] $Plan,
+        [Parameter(Mandatory)][string] $EvidenceDirectory,
+        [Parameter(Mandatory)][string] $RunId,
+        [AllowNull()][pscustomobject] $HostFacts
+    )
+
+    $result = Read-DevBoxJsonFile -Path (Join-Path $EvidenceDirectory 'system\hotreload.json')
+    if ($null -eq $result -or (Get-PropertyValue $result 'schemaVersion') -ne 1 -or [string] (Get-PropertyValue $result 'runId') -cne $RunId) {
+        New-DevBoxCheck -Name 'hot-reload' -Passed $false -Detail 'system/hotreload.json is missing, invalid or for another run.'
+        New-DevBoxCheck -Name 'hot-reload-cleanup' -Passed $false -Detail 'system/hotreload.json is missing, invalid or for another run.'
+        return
+    }
+    $before = Get-PropertyValue $result 'before'
+    $after = Get-PropertyValue $result 'after'
+    $sdk = [string] (Get-PropertyValue $result 'sdk')
+    $problems = [System.Collections.Generic.List[string]]::new()
+    if ([string] (Get-PropertyValue $before 'marker') -cne 'HR_V1') { $problems.Add('the app never answered HR_V1') }
+    if ([string] (Get-PropertyValue $after 'marker') -cne 'HR_V2') { $problems.Add("after the edit the app answered '$(Get-PropertyValue $after 'marker')', not HR_V2") }
+    foreach ($name in @('pid', 'started', 'processStart')) {
+        $old = Get-PropertyValue $before $name
+        $new = Get-PropertyValue $after $name
+        if ($null -eq $old -or $null -eq $new -or $old -ne $new) { $problems.Add("$name changed from '$old' to '$new'") }
+    }
+    $planSdks = @(Get-DevBoxPlanSdk -Plan $Plan)
+    if ($planSdks.Count -gt 0 -and $sdk -cne [string] $planSdks[0].version) { $problems.Add("it used .NET SDK '$sdk', not $($planSdks[0].version)") }
+    if ([string] (Get-PropertyValue (Get-PropertyValue $HostFacts 'hotReload') 'sdk') -cne $sdk) { $problems.Add('the host did not see the same SDK') }
+    $line = [string] (Get-PropertyValue $result 'hotReloadLine')
+    $detail = if ($problems.Count -eq 0) {
+        "HR_V1 -> HR_V2 $(Get-PropertyValue $result 'reloadSeconds') s after the edit, in the same process $(Get-PropertyValue $before 'pid') (no restart); ready $(Get-PropertyValue $result 'readySeconds') s after dotnet watch started; .NET SDK $sdk. dotnet watch: '$line'."
+    }
+    else {
+        "Not a hot reload: $($problems -join '; '). dotnet watch: '$line'; restart or build lines: $(@(Get-PropertyValue $result 'restartLines').Count)."
+    }
+    New-DevBoxCheck -Name 'hot-reload' -Passed ($problems.Count -eq 0) -Detail $detail
+
+    $alive = @(Get-PropertyValue $result 'alive' | Where-Object { $_ })
+    $leftover = @(Get-PropertyValue $result 'leftover' | Where-Object { $_ })
+    $listening = Get-PropertyValue $result 'portListening'
+    $cleanPassed = $alive.Count -eq 0 -and $leftover.Count -eq 0 -and $listening -is [bool] -and -not $listening
+    New-DevBoxCheck -Name 'hot-reload-cleanup' -Passed $cleanPassed `
+        -Detail "Process tree $(@(Get-PropertyValue $result 'tree') -join ' '); still alive: $(if ($alive.Count) { $alive -join ' ' } else { 'none' }); leftover build processes: $(if ($leftover.Count) { $leftover -join ' ' } else { 'none' }); port $(Get-PropertyValue $result 'port') listening: $listening."
+}
+
 function Test-DevBoxEvidence {
     param(
         [Parameter(Mandatory)][pscustomobject] $Plan,
@@ -4092,7 +4765,12 @@ function Test-DevBoxEvidence {
     }
 
     $visualStudio = $Plan.visualStudio
-    if ($visualStudio) {
+    if ($visualStudio -and $visualStudio.channel -ceq $script:DevBoxReleaseChannel) {
+        foreach ($check in @(Test-DevBoxPublicVsEvidence -Plan $Plan -EvidenceDirectory $EvidenceDirectory -RunId $RunId -HostFacts $HostFacts)) {
+            $checks.Add($check)
+        }
+    }
+    elseif ($visualStudio) {
         $minimum = [version] $visualStudio.minimumVersion
         $instances = @(Read-DevBoxJsonFile -Path (Join-Path $EvidenceDirectory 'system\vswhere-all.json') | ForEach-Object { $_ })
         $found = [System.Collections.Generic.List[string]]::new()
@@ -4166,6 +4844,12 @@ function Test-DevBoxEvidence {
             "Expected display language $($windows.displayLanguage), formats $($windows.regionalFormat), system locale $($windows.systemLocale); found $($problems -join ', ')."
         }
         $checks.Add((New-DevBoxCheck -Name 'windows-locale' -Passed ($problems.Count -eq 0) -Detail $windowsDetail))
+    }
+
+    if ($Plan.hotReload) {
+        foreach ($check in @(Test-DevBoxHotReloadEvidence -Plan $Plan -EvidenceDirectory $EvidenceDirectory -RunId $RunId -HostFacts $HostFacts)) {
+            $checks.Add($check)
+        }
     }
 
     $pwDirectory = Join-Path $EvidenceDirectory 'run\pw'
@@ -4377,6 +5061,103 @@ function Invoke-DevBoxWindowsStep {
     }
 }
 
+function Invoke-DevBoxVisualStudioStep {
+    param(
+        [Parameter(Mandatory)][pscustomobject] $Context,
+        [Parameter(Mandatory)][pscustomobject] $Plan,
+        [Parameter(Mandatory)][hashtable] $Contents,
+        [Parameter(Mandatory)][string] $RunId
+    )
+
+    $visualStudio = $Plan.visualStudio
+    $vsScript = Get-DevBoxScriptText -Contents $Contents -Key 'VisualStudio'
+    $startTask = [pscustomobject]@{
+        displayName = 'vs-start'
+        command     = ConvertTo-DevBoxCommand -ScriptText $vsScript -Name 'Visual Studio start' -Arguments (Get-DevBoxVisualStudioArgument -Plan $Plan -RunId $RunId -Action 'start')
+    }
+    $statusTask = [pscustomobject]@{
+        displayName = 'vs-status'
+        command     = ConvertTo-DevBoxCommand -ScriptText $vsScript -Name 'Visual Studio status' -Arguments (Get-DevBoxVisualStudioArgument -Plan $Plan -RunId $RunId -Action 'status')
+    }
+    $maxPolls = [int] [Math]::Ceiling($script:DevBoxPublicVsMinutes * 60 / $script:DevBoxPublicVsPollSeconds)
+    $label = "Visual Studio $($visualStudio.channelId) $($visualStudio.edition)"
+
+    # The installer outlives a customization task, so it runs in a detached SYSTEM scheduled
+    # task and later groups only read its state.
+    Write-Information "Installing $label at $($visualStudio.installationPath) as SYSTEM, unless it is already there."
+    $starts = 1
+    $polls = 0
+    $lines = (Invoke-DevBoxTaskGroup -Context $Context -Name "akadevmon-$RunId-vs-start" -Tasks @($startTask))['vs-start']
+    while ($true) {
+        $state = [string] (Get-DevBoxOutputValue -Lines $lines -Key 'VS_STATE')
+        if ($state -cin @('present', 'done')) {
+            break
+        }
+        if ($state -ceq 'failed') {
+            $notes = @($lines | Where-Object { $_ -and $_.StartsWith('NOTE:', [StringComparison]::Ordinal) } | ForEach-Object { $_.Substring(5) })
+            throw "Installing $label failed: $($notes -join ' | ')"
+        }
+        if ($state -ceq 'interrupted') {
+            if ($starts -ge $script:DevBoxPublicVsMaxStarts) {
+                throw "The $label install stopped before it finished $starts times."
+            }
+            $starts++
+            Write-Information "The $label install stopped before it finished; starting it again ($starts of $($script:DevBoxPublicVsMaxStarts))."
+            $lines = (Invoke-DevBoxTaskGroup -Context $Context -Name "akadevmon-$RunId-vs-start-$starts" -Tasks @($startTask))['vs-start']
+            continue
+        }
+        if ($state -cnotin @('started', 'running')) {
+            throw "The Visual Studio step reported '$state'."
+        }
+        $polls++
+        if ($polls -gt $maxPolls) {
+            throw "$label was not installed within $($script:DevBoxPublicVsMinutes) minutes."
+        }
+        Wait-DevBoxInterval -Seconds $script:DevBoxPublicVsPollSeconds
+        $lines = (Invoke-DevBoxTaskGroup -Context $Context -Name "akadevmon-$RunId-vs-status-$polls" -Tasks @($statusTask))['vs-status']
+        Write-Information "Visual Studio: $(Get-DevBoxOutputValue -Lines $lines -Key 'VS_STATE') (check $polls)."
+    }
+
+    $exitText = [string] (Get-DevBoxOutputValue -Lines $lines -Key 'VS_EXIT')
+    $facts = [pscustomobject][ordered]@{
+        state    = $state
+        starts   = $starts
+        exitCode = if ($exitText) { [int] $exitText } else { $null }
+        version  = [string] (Get-DevBoxOutputValue -Lines $lines -Key 'VS_VERSION')
+        logHits  = [string] (Get-DevBoxOutputValue -Lines $lines -Key 'VS_LOG_HITS')
+    }
+    $how = if ($state -ceq 'present') { 'already installed; kept as it is' } else { "installed (exit $($facts.exitCode))" }
+    Write-Information "$label $($facts.version): $how."
+    return $facts
+}
+
+function Invoke-DevBoxHotReloadStep {
+    param(
+        [Parameter(Mandatory)][pscustomobject] $Context,
+        [Parameter(Mandatory)][pscustomobject] $Plan,
+        [Parameter(Mandatory)][hashtable] $Contents,
+        [Parameter(Mandatory)][object[]] $Files,
+        [Parameter(Mandatory)][string] $RunId
+    )
+
+    $command = ConvertTo-DevBoxCommand -ScriptText (Get-DevBoxScriptText -Contents $Contents -Key 'HotReload') -Name 'hot reload' `
+        -Arguments (Get-DevBoxHotReloadArgument -Plan $Plan -Files $Files -RunId $RunId)
+    Write-Information "Running the dotnet watch hot reload test on port $($Plan.hotReload.port) as SYSTEM."
+    $lines = (Invoke-DevBoxTaskGroup -Context $Context -Name "akadevmon-$RunId-hotreload" `
+            -Tasks @([pscustomobject]@{ displayName = 'hotreload'; command = $command }))['hotreload']
+    if (@($lines) -cnotcontains 'HR_DONE') {
+        throw 'The hot reload test did not finish.'
+    }
+    $facts = [pscustomobject][ordered]@{
+        sdk     = [string] (Get-DevBoxOutputValue -Lines $lines -Key 'HR_SDK')
+        before  = [string] (Get-DevBoxOutputValue -Lines $lines -Key 'HR_BEFORE')
+        after   = [string] (Get-DevBoxOutputValue -Lines $lines -Key 'HR_AFTER')
+        cleanup = [string] (Get-DevBoxOutputValue -Lines $lines -Key 'HR_CLEANUP')
+    }
+    Write-Information "Hot reload: before $($facts.before); after $($facts.after); cleanup $($facts.cleanup)."
+    return $facts
+}
+
 function Invoke-DevBoxRunPlan {
     [CmdletBinding()]
     param(
@@ -4421,7 +5202,7 @@ function Invoke-DevBoxRunPlan {
         checks            = @()
     }
     # What the host saw from SYSTEM task output, kept next to the evidence and checked with it.
-    $hostFacts = [ordered]@{ schemaVersion = 1; runId = $runId; mode = $Plan.mode; dotnetSdks = @(); windows = $null }
+    $hostFacts = [ordered]@{ schemaVersion = 1; runId = $runId; mode = $Plan.mode; dotnetSdks = @(); windows = $null; visualStudio = $null; hotReload = $null }
     $github = $null
     $launched = $false
     $completed = $false
@@ -4462,6 +5243,9 @@ function Invoke-DevBoxRunPlan {
         }
 
         $hostFacts.dotnetSdks = Invoke-DevBoxSdkStep -Context $context -Plan $Plan -Contents $contents -RunId $runId
+        if ($isSystem -and $Plan.visualStudio) {
+            $hostFacts.visualStudio = Invoke-DevBoxVisualStudioStep -Context $context -Plan $Plan -Contents $contents -RunId $runId
+        }
 
         Write-Information "Staging $($stageTasks.Count) files."
         $staged = Invoke-DevBoxTaskGroup -Context $context -Name "akadevmon-$runId-stage" -Tasks $stageTasks
@@ -4483,6 +5267,9 @@ function Invoke-DevBoxRunPlan {
                 throw 'The smoke test did not finish.'
             }
             Write-Information ".NET $(Get-DevBoxOutputValue -Lines $smoke -Key 'DOTNET_VERSION'); build exit $(Get-DevBoxOutputValue -Lines $smoke -Key 'BUILD_EXIT'), Chromium install exit $(Get-DevBoxOutputValue -Lines $smoke -Key 'INSTALL_EXIT'), smoke exit $(Get-DevBoxOutputValue -Lines $smoke -Key 'SMOKE_EXIT')."
+            if ($Plan.hotReload) {
+                $hostFacts.hotReload = Invoke-DevBoxHotReloadStep -Context $context -Plan $Plan -Contents $contents -Files $files -RunId $runId
+            }
         }
         else {
             $encrypted = Protect-DevBoxToken -PublicKeyXml $publicKey -Token $github.Token
@@ -4609,6 +5396,7 @@ Export-ModuleMember -Function @(
     'Invoke-VmTestRunPreflight',
     'Invoke-VmTestRunPlan',
     'Assert-DevBoxConfig',
+    'ConvertFrom-DevBoxBundle',
     'Resolve-DevBoxVisualStudioTarget',
     'Resolve-DevBoxDotnetSdk',
     'New-DevBoxPlan',

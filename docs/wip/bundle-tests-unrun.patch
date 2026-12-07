@@ -1,0 +1,665 @@
+diff --git a/tests/Invoke-DevBoxRun.Tests.ps1 b/tests/Invoke-DevBoxRun.Tests.ps1
+index 5f66a81..4b85da1 100644
+--- a/tests/Invoke-DevBoxRun.Tests.ps1
++++ b/tests/Invoke-DevBoxRun.Tests.ps1
+@@ -72,6 +72,164 @@ BeforeAll {
+         }
+     }
+ 
++    # What Resolve-DevBoxVisualStudioTarget returns for public Visual Studio 18 Enterprise (no network).
++    $script:testVsSha = 'ab' * 32
++    $script:testVsPath = 'C:\Program Files\Microsoft Visual Studio\18\Enterprise'
++    $script:testVsBuild = '18.12.11312.210'
++    $script:testIntPreviewPath = 'C:\Program Files\Microsoft Visual Studio\18\IntPreview'
++
++    function New-TestPublicVsTarget {
++        param(
++            [string] $Sha256 = $script:testVsSha,
++            [string] $UrlSha256 = $Sha256,
++            [string] $Edition = 'Enterprise',
++            [string] $Source = 'public',
++            [string] $ChannelBuild = $script:testVsBuild
++        )
++        [pscustomobject]@{
++            minimumVersion        = $null
++            source                = $Source
++            channelManifest       = 'https://download.visualstudio.microsoft.com/download/pr/00000000-0000-0000-0000-000000000000/channel.json'
++            dropCommit            = $null
++            dropId                = $null
++            bootstrapperUrl       = "https://download.visualstudio.microsoft.com/download/pr/646c5a89-4d3a-4f43-985e-9c4c6771f304/$UrlSha256/vs_$Edition.exe"
++            bootstrapperSha256    = $Sha256
++            bootstrapperSigner    = 'CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US'
++            bootstrapperVersion   = '18.12.12412.261'
++            channelBuild          = $ChannelBuild
++            channelDisplayVersion = '18.12.1'
++        }
++    }
++
++    # The System example plus public Visual Studio 18 and the hot reload test, as the runnable bundle has them.
++    function New-TestPublicVsPlan {
++        param(
++            [scriptblock] $Change,
++            [pscustomobject] $Target = (New-TestPublicVsTarget)
++        )
++        $path = New-TestDevBoxConfigFile -BasePath $script:devBoxSystemExamplePath -Mutate {
++            param($c)
++            $c | Add-Member -NotePropertyName visualStudio -NotePropertyValue ([pscustomobject]@{
++                    majorVersion  = 18
++                    channel       = 'Release'
++                    edition       = 'Enterprise'
++                    workloads     = @('Microsoft.VisualStudio.Workload.ManagedDesktop')
++                    languagePacks = @('en-US', 'ja-JP')
++                    ifInstalled   = 'keep'
++                })
++            $c | Add-Member -NotePropertyName hotReload -NotePropertyValue ([pscustomobject]@{ port = 5199 })
++            if ($Change) {
++                & $Change $c
++            }
++        }
++        $config = Assert-DevBoxConfig -ConfigPath $path
++        New-DevBoxPlan -Config $config -VisualStudioTarget $Target -DotnetSdks (Resolve-DevBoxDotnetSdk -Config $config -Offline)
++    }
++
++    function New-TestPublicVsHostFacts {
++        param(
++            [Parameter(Mandatory)][string] $RunId,
++            [string] $State = 'present'
++        )
++        $facts = New-TestSystemHostFacts -RunId $RunId
++        $facts | Add-Member -NotePropertyName visualStudio -NotePropertyValue ([pscustomobject]@{
++                state    = $State
++                starts   = 1
++                exitCode = if ($State -ceq 'done') { 0 } else { $null }
++                version  = $script:testVsBuild
++                logHits  = if ($State -ceq 'done') { 'imds:0,vsdrop:0,authFail:0,manifest:0' } else { '' }
++            })
++        $facts | Add-Member -NotePropertyName hotReload -NotePropertyValue ([pscustomobject]@{
++                sdk     = '10.0.404'
++                before  = 'HR_V1 pid 4242 ready 12.3 s'
++                after   = 'HR_V2 pid 4242 after 1.5 s'
++                cleanup = 'alive 0, leftover 0, port listening False'
++            })
++        return $facts
++    }
++
++    # What Complete-DevBoxRun.ps1 and the Visual Studio task leave in the evidence for public Visual Studio.
++    function Add-TestPublicVsEvidence {
++        param(
++            [Parameter(Mandatory)][string] $Directory,
++            [Parameter(Mandatory)][string] $RunId,
++            [string] $State = 'present'
++        )
++        $intPreview = [ordered]@{
++            instanceId          = '0123abcd'
++            installationPath    = $script:testIntPreviewPath
++            installationVersion = '18.15.12505.45'
++            productId           = 'Microsoft.VisualStudio.Product.Enterprise'
++            channelId           = 'VisualStudio.18.IntPreview'
++            isComplete          = $true
++            isLaunchable        = $true
++        }
++        $release = [ordered]@{
++            instanceId          = '4567cdef'
++            installationPath    = $script:testVsPath
++            installationVersion = $script:testVsBuild
++            productId           = 'Microsoft.VisualStudio.Product.Enterprise'
++            channelId           = 'VisualStudio.18.Release'
++            isComplete          = $true
++            isLaunchable        = $true
++        }
++        Write-TestJson -Path (Join-Path $Directory 'system\vswhere-all.json') -Value @($intPreview, $release)
++        Write-TestJson -Path (Join-Path $Directory 'system\vswhere-requires.json') -Value @($release)
++        $done = $State -ceq 'done'
++        Write-TestJson -Path (Join-Path $Directory 'system\vs-install.json') -Value ([ordered]@{
++                schemaVersion      = 1
++                runId              = $RunId
++                state              = $State
++                exitCode           = if ($done) { 0 } else { $null }
++                seconds            = if ($done) { 231 } else { $null }
++                bootstrapperSha256 = $script:testVsSha
++                installPath        = $script:testVsPath
++                requestedIds       = @('Microsoft.VisualStudio.Workload.ManagedDesktop')
++                requestedLanguages = @('en-US', 'ja-JP')
++                target             = [ordered]@{
++                    instanceId       = '4567cdef'
++                    path             = $script:testVsPath
++                    channelId        = 'VisualStudio.18.Release'
++                    productId        = 'Microsoft.VisualStudio.Product.Enterprise'
++                    version          = $script:testVsBuild
++                    complete         = $true
++                    launchable       = $true
++                    missingIds       = @()
++                    languages        = @('en-US', 'ja-JP')
++                    missingLanguages = @()
++                }
++                othersBefore       = @([ordered]@{ instanceId = '0123abcd'; path = $script:testIntPreviewPath; version = '18.15.12505.45'; complete = $true; launchable = $true })
++                logHits            = if ($done) { [ordered]@{ imds = 0; vsdrop = 0; authFail = 0; manifest = 0 } } else { $null }
++            })
++    }
++
++    # What Invoke-DevBoxHotReload.ps1 writes after a hot reload in the same process.
++    function Add-TestHotReloadEvidence {
++        param(
++            [Parameter(Mandatory)][string] $Directory,
++            [Parameter(Mandatory)][string] $RunId
++        )
++        $before = [ordered]@{ marker = 'HR_V1'; pid = 4242; started = '2026-12-04T17:30:00.0000000Z'; processStart = '2026-12-04T17:29:59.5000000Z' }
++        $after = [ordered]@{ marker = 'HR_V2'; pid = 4242; started = '2026-12-04T17:30:00.0000000Z'; processStart = '2026-12-04T17:29:59.5000000Z' }
++        Write-TestJson -Path (Join-Path $Directory 'system\hotreload.json') -Value ([ordered]@{
++                schemaVersion = 1
++                runId         = $RunId
++                sdk           = '10.0.404'
++                port          = 5199
++                before        = $before
++                after         = $after
++                readySeconds  = 12.3
++                reloadSeconds = 1.5
++                hotReloadLine = 'dotnet watch : Hot reload succeeded.'
++                restartLines  = @()
++                watchExited   = $false
++                tree          = @('100:dotnet.exe', '4242:hr.exe')
++                alive         = @()
++                portListening = $false
++                leftover      = @()
++            })
++    }
++
+     function Get-TestSha256 {
+         param([Parameter(Mandatory)][AllowEmptyCollection()][byte[]] $Bytes)
+         [Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData($Bytes)).ToLowerInvariant()
+@@ -1359,6 +1517,11 @@ Describe 'Dev Box System-only runs' {
+             @{ Case = 'an http NuGet source'; Base = 'system'; Expected = '*schema*'; Mutate = { param($c) $c.playwright.nugetSources = @('http://packagefeedproxy.microsoft.io/nuget/v3/index.json') } }
+             @{ Case = 'a NuGet source with a query'; Base = 'system'; Expected = '*schema*'; Mutate = { param($c) $c.playwright.nugetSources = @('https://example.com/nuget?x=1') } }
+             @{ Case = 'a time zone with a quote'; Base = 'system'; Expected = '*schema*'; Mutate = { param($c) $c.windows.timeZone = "Tokyo'; calc" } }
++            @{ Case = 'public Visual Studio in an msedge run'; Base = 'user'; Expected = '*channel Release is only supported in System-only runs*'; Mutate = { param($c) $c.visualStudio.channel = 'Release'; $c.visualStudio.PSObject.Properties.Remove('minimumVersion') } }
++            @{ Case = 'Visual Studio languages with an internal channel'; Base = 'user'; Expected = '*languagePacks is only supported with channel Release*'; Mutate = { param($c) $c.visualStudio | Add-Member -NotePropertyName languagePacks -NotePropertyValue @('ja-JP') } }
++            @{ Case = 'the hot reload test in an msedge run'; Base = 'user'; Expected = '*hotReload is only supported with playwright.browser chromium*'; Mutate = { param($c) $c | Add-Member -NotePropertyName hotReload -NotePropertyValue ([pscustomobject]@{ port = 5199 }) } }
++            @{ Case = 'recommended components for public Visual Studio'; Base = 'system'; Expected = '*includeRecommended is not supported yet with channel Release*'; Mutate = { param($c) $c | Add-Member -NotePropertyName visualStudio -NotePropertyValue ([pscustomobject]@{ majorVersion = 18; channel = 'Release'; edition = 'Enterprise'; workloads = @('Microsoft.VisualStudio.Workload.ManagedDesktop'); includeRecommended = $true }) } }
++            @{ Case = 'a privileged hot reload port'; Base = 'system'; Expected = '*schema*'; Mutate = { param($c) $c | Add-Member -NotePropertyName hotReload -NotePropertyValue ([pscustomobject]@{ port = 80 }) } }
+         ) {
+             $basePath = if ($Base -ceq 'user') { $script:devBoxPinnedPath } else { $script:devBoxSystemExamplePath }
+             $path = New-TestDevBoxConfigFile -BasePath $basePath -Mutate $Mutate
+@@ -1491,6 +1654,107 @@ Describe 'Dev Box System-only runs' {
+         }
+     }
+ 
++    Context 'public Visual Studio and hot reload plan' {
++        BeforeAll {
++            $script:publicVsPlan = New-TestPublicVsPlan
++        }
++
++        It 'plans public Visual Studio as a new instance and the hot reload test after the smoke test' {
++            $plan = $script:publicVsPlan
++            $plan.mode | Should -BeExactly 'system'
++            (New-TestPublicVsPlan).planHash | Should -BeExactly $plan.planHash
++            $plan.visualStudio.channelId | Should -BeExactly 'VisualStudio.18.Release'
++            $plan.visualStudio.productId | Should -BeExactly 'Microsoft.VisualStudio.Product.Enterprise'
++            $plan.visualStudio.installationPath | Should -BeExactly $script:testVsPath
++            @($plan.visualStudio.components) | Should -Be @('Microsoft.VisualStudio.Workload.ManagedDesktop')
++            @($plan.visualStudio.languagePacks) | Should -Be @('en-US', 'ja-JP')
++            $plan.visualStudio.ifInstalled | Should -BeExactly 'keep'
++            $plan.visualStudio.bootstrapperSha256 | Should -BeExactly $script:testVsSha
++            $plan.visualStudio.channelBuild | Should -BeExactly $script:testVsBuild
++            $plan.visualStudio.PSObject.Properties.Name | Should -Not -Contain 'includeRecommended'
++            $plan.hotReload.port | Should -Be 5199
++            @($plan.artifacts | Where-Object role -ceq 'system' | ForEach-Object name) | Should -Contain 'VisualStudio'
++            @($plan.artifacts | Where-Object role -ceq 'system' | ForEach-Object name) | Should -Contain 'HotReload'
++            @($plan.steps).Count | Should -Be 12
++            $vsStep = @($plan.steps | Where-Object { $_ -like '*public Visual Studio bootstrapper*' })
++            $vsStep.Count | Should -Be 1
++            $vsStep[0] | Should -BeLike "*$($script:testVsSha)*as a new instance in $($script:testVsPath)*other instances are never touched"
++            [array]::IndexOf($plan.steps, $vsStep[0]) | Should -BeLessThan ([array]::IndexOf($plan.steps, @($plan.steps | Where-Object { $_ -like '*stage the smoke project*' })[0]))
++            @($plan.steps | Where-Object { $_ -like '*dotnet watch as SYSTEM on 127.0.0.1:5199*' }).Count | Should -Be 1
++            $plan.steps[-1] | Should -BeExactly 'Host: verify the facts, the smoke build, Visual Studio, the .NET SDK, the Windows language settings, hot reload, the Playwright artifacts and scan the evidence for tokens'
++            ($plan.warnings -join "`n") | Should -Match 'never updated'
++            ($plan.warnings -join "`n") | Should -Match 'new hash that needs a new approval'
++            ($plan.warnings -join "`n") | Should -Match 'IDE hot reload needs devenv in a signed-in session'
++        }
++
++        It 'changes the plan hash when <Case> changes' -ForEach @(
++            @{ Case = 'the bootstrapper'; Target = { New-TestPublicVsTarget -Sha256 ('cd' * 32) }; Change = $null }
++            @{ Case = 'the channel build'; Target = { New-TestPublicVsTarget -ChannelBuild '18.13.11400.100' }; Change = $null }
++            @{ Case = 'the Visual Studio languages'; Target = $null; Change = { param($c) $c.visualStudio.languagePacks = @('en-US') } }
++            @{ Case = 'the hot reload port'; Target = $null; Change = { param($c) $c.hotReload.port = 5200 } }
++        ) {
++            $target = if ($Target) { & $Target } else { New-TestPublicVsTarget }
++            (New-TestPublicVsPlan -Target $target -Change $Change).planHash | Should -Not -Be $script:publicVsPlan.planHash
++        }
++
++        It 'refuses a resolved bootstrapper that <Case>' -ForEach @(
++            @{ Case = 'is not public'; Target = { New-TestPublicVsTarget -Source 'pinned' } }
++            @{ Case = 'has a SHA-256 other than its URL'; Target = { New-TestPublicVsTarget -UrlSha256 ('cd' * 32) } }
++            @{ Case = 'is for another edition'; Target = { New-TestPublicVsTarget -Edition 'Professional' } }
++            @{ Case = 'is for another major version'; Target = { New-TestPublicVsTarget -ChannelBuild '17.14.36000.1' } }
++        ) {
++            { New-TestPublicVsPlan -Target (& $Target) } | Should -Throw '*public Visual Studio bootstrapper does not match the configuration*'
++        }
++
++        It 'pins public Visual Studio only online' {
++            $config = (ConvertFrom-DevBoxBundle -Path (Join-Path $script:root '.agency\bundles\spike-02-ja-vs18.md')).Config
++            { Resolve-DevBoxVisualStudioTarget -Config $config -Offline } | Should -Throw '*can only be planned online*'
++            Mock -ModuleName AzureDevVm Get-DevBoxPublicVsBootstrapper {
++                $target = New-TestPublicVsTarget
++                [pscustomobject]@{
++                    bootstrapperUrl       = $target.bootstrapperUrl
++                    bootstrapperSha256    = $target.bootstrapperSha256
++                    bootstrapperSigner    = $target.bootstrapperSigner
++                    bootstrapperVersion   = $target.bootstrapperVersion
++                    channelManifest       = $target.channelManifest
++                    channelBuild          = $target.channelBuild
++                    channelDisplayVersion = $target.channelDisplayVersion
++                }
++            }
++            $resolved = Resolve-DevBoxVisualStudioTarget -Config $config
++            $resolved.source | Should -BeExactly 'public'
++            $resolved.bootstrapperSha256 | Should -BeExactly $script:testVsSha
++            $resolved.channelBuild | Should -BeExactly $script:testVsBuild
++            Should -Invoke -ModuleName AzureDevVm Get-DevBoxPublicVsBootstrapper -Times 1 -Exactly -ParameterFilter { $MajorVersion -eq 18 -and $Edition -ceq 'Enterprise' }
++        }
++
++        It 'passes the Visual Studio and hot reload tasks their arguments within the command limit' {
++            $result = InModuleScope AzureDevVm -Parameters @{ Plan = $script:publicVsPlan; RunId = $script:testRunId } {
++                param($Plan, $RunId)
++                $contents = Get-DevBoxArtifactContent -Plan $Plan
++                $files = Get-DevBoxRunFile -Plan $Plan -Contents $contents -RunId $RunId
++                $vs = Get-DevBoxVisualStudioArgument -Plan $Plan -RunId $RunId -Action 'start'
++                $hotReload = Get-DevBoxHotReloadArgument -Plan $Plan -Files $files -RunId $RunId
++                [pscustomobject]@{
++                    Files          = $files
++                    Vs             = $vs
++                    HotReload      = $hotReload
++                    VsLength       = (ConvertTo-DevBoxCommand -ScriptText (Get-DevBoxScriptText -Contents $contents -Key 'VisualStudio') -Name 'vs' -Arguments $vs).Length
++                    HotReloadLength = (ConvertTo-DevBoxCommand -ScriptText (Get-DevBoxScriptText -Contents $contents -Key 'HotReload') -Name 'hr' -Arguments $hotReload).Length
++                }
++            }
++            @($result.Vs.Keys) | Should -Be @('Action', 'RunId', 'Edition', 'UrlBase64', 'Sha256', 'Add', 'Languages')
++            [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($result.Vs['UrlBase64'])) | Should -BeExactly $script:publicVsPlan.visualStudio.bootstrapperUrl
++            $result.Vs['Sha256'] | Should -BeExactly $script:testVsSha
++            $result.Vs['Add'] | Should -BeExactly 'Microsoft.VisualStudio.Workload.ManagedDesktop'
++            $result.Vs['Languages'] | Should -BeExactly 'en-US,ja-JP'
++            $result.HotReload['Port'] | Should -BeExactly '5199'
++            $result.HotReload['NugetSha256'] | Should -BeExactly ($result.Files | Where-Object Name -ceq 'smoke/nuget.config').Sha256
++            $result.VsLength | Should -BeLessThan 7500
++            $result.HotReloadLength | Should -BeLessThan 7500
++        }
++    }
++
+     Context 'NuGet sources' {
+         It 'refuses <Case> as a NuGet source' -ForEach @(
+             @{ Case = 'http'; Source = 'http://packagefeedproxy.microsoft.io/nuget/v3/index.json' }
+@@ -1824,6 +2088,59 @@ Describe 'Dev Box System-only runs' {
+             & $Mutate $script:systemEvidence $script:systemHostFacts
+             @(Invoke-TestSystemEvidenceCheck | Where-Object { -not $_.passed } | ForEach-Object name) | Should -Be $Failed
+         }
++
++        It 'passes public Visual Studio <State> and the hot reload test' -ForEach @(
++            @{ State = 'present' }
++            @{ State = 'done' }
++        ) {
++            Add-TestPublicVsEvidence -Directory $script:systemEvidence -RunId $script:testRunId -State $State
++            Add-TestHotReloadEvidence -Directory $script:systemEvidence -RunId $script:testRunId
++            $script:systemHostFacts = New-TestPublicVsHostFacts -RunId $script:testRunId -State $State
++            $checks = @(Invoke-TestSystemEvidenceCheck -Plan (New-TestPublicVsPlan))
++            @($checks | ForEach-Object name) | Should -Be @('facts', 'smoke', 'visual-studio', 'visual-studio-components', 'visual-studio-install', 'visual-studio-languages',
++                'visual-studio-others', 'dotnet-sdk', 'windows-locale', 'hot-reload', 'hot-reload-cleanup', 'playwright-png', 'playwright-webm', 'playwright-zip',
++                'playwright-result', 'secret-scan')
++            @($checks | Where-Object { -not $_.passed } | ForEach-Object { "$($_.name): $($_.detail)" }) | Should -BeNullOrEmpty
++            ($checks | Where-Object name -ceq 'hot-reload').detail | Should -BeLike '*HR_V1 -> HR_V2*same process 4242*'
++            ($checks | Where-Object name -ceq 'visual-studio-others').detail | Should -BeLike "*Unchanged: 18.15.12505.45 at $($script:testIntPreviewPath)*"
++        }
++
++        It 'fails public Visual Studio or hot reload when <Case>' -ForEach @(
++            @{ Case = 'the instance is not launchable'; State = 'present'; Failed = @('visual-studio'); Mutate = { param($d, $f) Update-TestJson -Path "$d\system\vswhere-all.json" -Mutate { param($all) $all[1].isLaunchable = $false } } }
++            @{ Case = 'the instance is somewhere else'; State = 'present'; Failed = @('visual-studio'); Mutate = { param($d, $f) Update-TestJson -Path "$d\system\vswhere-all.json" -Mutate { param($all) $all[1].installationPath = 'D:\VS' } } }
++            @{ Case = 'vswhere -requires found nothing'; State = 'present'; Failed = @('visual-studio-components'); Mutate = { param($d, $f) Write-TestJson -Path "$d\system\vswhere-requires.json" -Value @() } }
++            @{ Case = 'vs-install.json is for another run'; State = 'present'; Failed = @('visual-studio-install', 'visual-studio-languages', 'visual-studio-others'); Mutate = { param($d, $f) Update-TestJson -Path "$d\system\vs-install.json" -Mutate { param($i) $i.runId = '20261204-171819-ffff' } } }
++            @{ Case = 'vs-install.json is for another bootstrapper'; State = 'done'; Failed = @('visual-studio-install', 'visual-studio-languages', 'visual-studio-others'); Mutate = { param($d, $f) Update-TestJson -Path "$d\system\vs-install.json" -Mutate { param($i) $i.bootstrapperSha256 = 'cd' * 32 } } }
++            @{ Case = 'vs-install.json is missing'; State = 'present'; Failed = @('visual-studio-install', 'visual-studio-languages', 'visual-studio-others'); Mutate = { param($d, $f) Remove-Item -LiteralPath "$d\system\vs-install.json" } }
++            @{ Case = 'the installer exited with 1'; State = 'done'; Failed = @('visual-studio-install'); Mutate = { param($d, $f) Update-TestJson -Path "$d\system\vs-install.json" -Mutate { param($i) $i.exitCode = 1 } } }
++            @{ Case = 'the exit code is a string'; State = 'done'; Failed = @('visual-studio-install'); Mutate = { param($d, $f) Update-TestJson -Path "$d\system\vs-install.json" -Mutate { param($i) $i.exitCode = '0' } } }
++            @{ Case = 'the installed version is older than the planned channel build'; State = 'done'; Failed = @('visual-studio-install'); Mutate = { param($d, $f) Update-TestJson -Path "$d\system\vswhere-all.json" -Mutate { param($all) $all[1].installationVersion = '18.11.11000.1' } } }
++            @{ Case = 'the host saw another state'; State = 'done'; Failed = @('visual-studio-install'); Mutate = { param($d, $f) $f.visualStudio.state = 'present' } }
++            @{ Case = 'the host did not see the instance as present'; State = 'present'; Failed = @('visual-studio-install'); Mutate = { param($d, $f) $f.visualStudio = $null } }
++            @{ Case = 'the task reported failed'; State = 'present'; Failed = @('visual-studio-install'); Mutate = { param($d, $f) Update-TestJson -Path "$d\system\vs-install.json" -Mutate { param($i) $i.state = 'failed' } } }
++            @{ Case = 'a language is missing'; State = 'present'; Failed = @('visual-studio-languages'); Mutate = { param($d, $f) Update-TestJson -Path "$d\system\vs-install.json" -Mutate { param($i) $i.target.languages = @('en-US') } } }
++            @{ Case = 'the IntPreview instance changed version'; State = 'done'; Failed = @('visual-studio-others'); Mutate = { param($d, $f) Update-TestJson -Path "$d\system\vswhere-all.json" -Mutate { param($all) $all[0].installationVersion = '18.16.1.1' } } }
++            @{ Case = 'the IntPreview instance became incomplete'; State = 'done'; Failed = @('visual-studio-others'); Mutate = { param($d, $f) Update-TestJson -Path "$d\system\vswhere-all.json" -Mutate { param($all) $all[0].isComplete = $false } } }
++            @{ Case = 'the IntPreview instance is gone'; State = 'done'; Failed = @('visual-studio-others'); Mutate = { param($d, $f) Write-TestJson -Path "$d\system\vswhere-all.json" -Value @((Get-Content -LiteralPath "$d\system\vswhere-all.json" -Raw | ConvertFrom-Json)[1]) } }
++            @{ Case = 'the marker never changed'; State = 'present'; Failed = @('hot-reload'); Mutate = { param($d, $f) Update-TestJson -Path "$d\system\hotreload.json" -Mutate { param($r) $r.after.marker = 'HR_V1' } } }
++            @{ Case = 'the app never answered'; State = 'present'; Failed = @('hot-reload'); Mutate = { param($d, $f) Update-TestJson -Path "$d\system\hotreload.json" -Mutate { param($r) $r.before = $null; $r.after = $null } } }
++            @{ Case = 'the process restarted'; State = 'present'; Failed = @('hot-reload'); Mutate = { param($d, $f) Update-TestJson -Path "$d\system\hotreload.json" -Mutate { param($r) $r.after.pid = 4343 } } }
++            @{ Case = 'the app started again in a reused process ID'; State = 'present'; Failed = @('hot-reload'); Mutate = { param($d, $f) Update-TestJson -Path "$d\system\hotreload.json" -Mutate { param($r) $r.after.processStart = '2026-12-04T17:31:00.0000000Z' } } }
++            @{ Case = 'the test used another SDK'; State = 'present'; Failed = @('hot-reload'); Mutate = { param($d, $f) Update-TestJson -Path "$d\system\hotreload.json" -Mutate { param($r) $r.sdk = '11.0.100' }; $f.hotReload.sdk = '11.0.100' } }
++            @{ Case = 'the host did not see the SDK'; State = 'present'; Failed = @('hot-reload'); Mutate = { param($d, $f) $f.hotReload = $null } }
++            @{ Case = 'a process is still alive'; State = 'present'; Failed = @('hot-reload-cleanup'); Mutate = { param($d, $f) Update-TestJson -Path "$d\system\hotreload.json" -Mutate { param($r) $r.alive = @('4242:hr.exe') } } }
++            @{ Case = 'a build process was left over'; State = 'present'; Failed = @('hot-reload-cleanup'); Mutate = { param($d, $f) Update-TestJson -Path "$d\system\hotreload.json" -Mutate { param($r) $r.leftover = @(5151) } } }
++            @{ Case = 'the port is still listening'; State = 'present'; Failed = @('hot-reload-cleanup'); Mutate = { param($d, $f) Update-TestJson -Path "$d\system\hotreload.json" -Mutate { param($r) $r.portListening = $true } } }
++            @{ Case = 'the port state is unknown'; State = 'present'; Failed = @('hot-reload-cleanup'); Mutate = { param($d, $f) Update-TestJson -Path "$d\system\hotreload.json" -Mutate { param($r) $r.portListening = $null } } }
++            @{ Case = 'hotreload.json is missing'; State = 'present'; Failed = @('hot-reload', 'hot-reload-cleanup'); Mutate = { param($d, $f) Remove-Item -LiteralPath "$d\system\hotreload.json" } }
++            @{ Case = 'hotreload.json is for another run'; State = 'present'; Failed = @('hot-reload', 'hot-reload-cleanup'); Mutate = { param($d, $f) Update-TestJson -Path "$d\system\hotreload.json" -Mutate { param($r) $r.runId = '20261204-171819-ffff' } } }
++        ) {
++            Add-TestPublicVsEvidence -Directory $script:systemEvidence -RunId $script:testRunId -State $State
++            Add-TestHotReloadEvidence -Directory $script:systemEvidence -RunId $script:testRunId
++            $script:systemHostFacts = New-TestPublicVsHostFacts -RunId $script:testRunId -State $State
++            & $Mutate $script:systemEvidence $script:systemHostFacts
++            @(Invoke-TestSystemEvidenceCheck -Plan (New-TestPublicVsPlan) | Where-Object { -not $_.passed } | ForEach-Object name) | Should -Be $Failed
++        }
+     }
+ 
+     Context 'apply' {
+@@ -1833,6 +2150,11 @@ Describe 'Dev Box System-only runs' {
+             $script:groupCommands = @{}
+             $script:smokeLines = [string[]] @('DOTNET_VERSION=10.0.404', 'BUILD_EXIT=0', 'INSTALL_EXIT=0', 'SMOKE_EXIT=0', 'SMOKE_DONE')
+             $script:evidenceMutation = $null
++            $script:evidenceAddition = $null
++            $script:vsResponses = @(, [string[]] @("VS_VERSION=$($script:testVsBuild)", 'VS_STATE=present'))
++            $script:vsIndex = 0
++            $script:hotReloadLines = [string[]] @('HR_SDK=10.0.404', 'HR_BEFORE=HR_V1 pid 4242 ready 12.3 s', 'HR_AFTER=HR_V2 pid 4242 after 1.5 s',
++                'HR_CLEANUP=alive 0, leftover 0, port listening False', 'HR_DONE')
+             $script:stagedFiles = $null
+             $script:applyZip = $null
+             $script:restartCount = 0
+@@ -1884,9 +2206,20 @@ Describe 'Dev Box System-only runs' {
+                 elseif ($stage -ceq 'smoke') {
+                     $result['smoke'] = $script:smokeLines
+                 }
++                elseif ($stage -cmatch '^vs-(start|status)(-\d+)?$') {
++                    $index = [Math]::Min($script:vsIndex, $script:vsResponses.Count - 1)
++                    $script:vsIndex++
++                    $result["vs-$($Matches[1])"] = [string[]] $script:vsResponses[$index]
++                }
++                elseif ($stage -ceq 'hotreload') {
++                    $result['hotreload'] = $script:hotReloadLines
++                }
+                 elseif ($stage -ceq 'complete') {
+                     $box = Join-Path $script:applyRoot "box-$runId"
+                     New-TestSystemEvidence -Directory $box -RunId $runId
++                    if ($script:evidenceAddition) {
++                        & $script:evidenceAddition $box $runId
++                    }
+                     if ($script:evidenceMutation) {
+                         & $script:evidenceMutation $box
+                     }
+@@ -1963,6 +2296,259 @@ Describe 'Dev Box System-only runs' {
+                 Should -Throw '*The smoke test did not finish.*The run was stopped*'
+             Should -Invoke -ModuleName AzureDevVm Invoke-DevBoxTaskGroup -Times 1 -Exactly -ParameterFilter { $Name -like '*-stop' }
+         }
++
++        It 'keeps public Visual Studio that is already installed and runs the hot reload test after the smoke test' {
++            $plan = New-TestPublicVsPlan
++            $script:evidenceAddition = {
++                param($d, $runId)
++                Add-TestPublicVsEvidence -Directory $d -RunId $runId -State 'present'
++                Add-TestHotReloadEvidence -Directory $d -RunId $runId
++            }
++            $result = Invoke-DevBoxRunPlan -Plan $plan -ExpectedPlanHash $plan.planHash -EvidenceDirectory $script:applyRoot
++            @($result.checks | Where-Object { -not $_.passed } | ForEach-Object { "$($_.name): $($_.detail)" }) | Should -BeNullOrEmpty
++            $result.status | Should -BeExactly 'Passed'
++            @($result.checks | ForEach-Object name) | Should -Contain 'visual-studio-others'
++            @($result.checks | ForEach-Object name) | Should -Contain 'hot-reload-cleanup'
++            @($script:groupNames | ForEach-Object { $_ -replace '^akadevmon-\d{8}-\d{6}-[0-9a-f]{4}-', '' }) |
++                Should -Be @('lang-start', 'lang-status-1', 'locale', 'locale-verify', 'init', 'sdk', 'vs-start', 'stage', 'smoke', 'hotreload', 'complete', 'fetch-1')
++            Should -Invoke -ModuleName AzureDevVm Get-DevBoxGitHubToken -Times 0 -Exactly
++
++            $vs = ConvertFrom-TestDevBoxCommand -Command $script:groupCommands['vs-start']
++            Get-TestCommandArgument -Wrapper $vs -Name 'Action' | Should -BeExactly 'start'
++            Get-TestCommandArgument -Wrapper $vs -Name 'RunId' | Should -BeExactly $result.runId
++            Get-TestCommandArgument -Wrapper $vs -Name 'Edition' | Should -BeExactly 'Enterprise'
++            Get-TestCommandArgument -Wrapper $vs -Name 'Sha256' | Should -BeExactly $script:testVsSha
++            Get-TestCommandArgument -Wrapper $vs -Name 'Add' | Should -BeExactly 'Microsoft.VisualStudio.Workload.ManagedDesktop'
++            Get-TestCommandArgument -Wrapper $vs -Name 'Languages' | Should -BeExactly 'en-US,ja-JP'
++            $hotReload = ConvertFrom-TestDevBoxCommand -Command $script:groupCommands['hotreload']
++            Get-TestCommandArgument -Wrapper $hotReload -Name 'RunId' | Should -BeExactly $result.runId
++            Get-TestCommandArgument -Wrapper $hotReload -Name 'Port' | Should -BeExactly '5199'
++            Get-TestCommandArgument -Wrapper $hotReload -Name 'NugetSha256' | Should -BeExactly ($script:stagedFiles | Where-Object Name -ceq 'smoke/nuget.config').Sha256
++
++            $hostFacts = Get-Content -LiteralPath (Join-Path (Join-Path $script:applyRoot $result.runId) 'host-facts.json') -Raw | ConvertFrom-Json
++            $hostFacts.visualStudio.state | Should -BeExactly 'present'
++            $hostFacts.visualStudio.version | Should -BeExactly $script:testVsBuild
++            $hostFacts.visualStudio.starts | Should -Be 1
++            $hostFacts.hotReload.sdk | Should -BeExactly '10.0.404'
++            $hostFacts.hotReload.after | Should -BeLike 'HR_V2 pid 4242*'
++        }
++
++        It 'polls a new public Visual Studio install until it is done' {
++            $plan = New-TestPublicVsPlan
++            $script:vsResponses = @(
++                [string[]] @('VS_STATE=started'),
++                [string[]] @('VS_STATE=running'),
++                [string[]] @('VS_EXIT=0', 'VS_LOG_HITS=imds:0,vsdrop:0,authFail:0,manifest:0', "VS_VERSION=$($script:testVsBuild)", 'VS_STATE=done'))
++            $script:evidenceAddition = {
++                param($d, $runId)
++                Add-TestPublicVsEvidence -Directory $d -RunId $runId -State 'done'
++                Add-TestHotReloadEvidence -Directory $d -RunId $runId
++            }
++            $result = Invoke-DevBoxRunPlan -Plan $plan -ExpectedPlanHash $plan.planHash -EvidenceDirectory $script:applyRoot
++            @($result.checks | Where-Object { -not $_.passed } | ForEach-Object { "$($_.name): $($_.detail)" }) | Should -BeNullOrEmpty
++            $result.status | Should -BeExactly 'Passed'
++            @($script:groupNames | ForEach-Object { $_ -replace '^akadevmon-\d{8}-\d{6}-[0-9a-f]{4}-', '' } | Where-Object { $_ -like 'vs-*' }) |
++                Should -Be @('vs-start', 'vs-status-1', 'vs-status-2')
++            Get-TestCommandArgument -Wrapper (ConvertFrom-TestDevBoxCommand -Command $script:groupCommands['vs-status']) -Name 'Action' | Should -BeExactly 'status'
++            $hostFacts = Get-Content -LiteralPath (Join-Path (Join-Path $script:applyRoot $result.runId) 'host-facts.json') -Raw | ConvertFrom-Json
++            $hostFacts.visualStudio.state | Should -BeExactly 'done'
++            $hostFacts.visualStudio.exitCode | Should -Be 0
++            $hostFacts.visualStudio.logHits | Should -BeExactly 'imds:0,vsdrop:0,authFail:0,manifest:0'
++        }
++
++        It 'stops before the smoke test when public Visual Studio <Case>' -ForEach @(
++            @{ Case = 'cannot be installed'; Expected = '*failed:*Modifying or repairing an instance is not supported yet.*'; Groups = @('vs-start')
++                Responses = @(, [string[]] @('NOTE:An incomplete instance is at the install path. Modifying or repairing an instance is not supported yet.', 'VS_STATE=failed')) }
++            @{ Case = 'stops twice before it finishes'; Expected = '*stopped before it finished 2 times*'; Groups = @('vs-start', 'vs-status-1', 'vs-start-2', 'vs-status-2')
++                Responses = @([string[]] @('VS_STATE=started'), [string[]] @('VS_STATE=interrupted'), [string[]] @('VS_STATE=started'), [string[]] @('VS_STATE=interrupted')) }
++            @{ Case = 'reports an unknown state'; Expected = "*reported 'weird'*"; Groups = @('vs-start'); Responses = @(, [string[]] @('VS_STATE=weird')) }
++            @{ Case = 'never finishes'; Expected = '*was not installed within 3 minutes*'; Groups = @('vs-start', 'vs-status-1', 'vs-status-2', 'vs-status-3')
++                Responses = @([string[]] @('VS_STATE=started'), [string[]] @('VS_STATE=running')) }
++        ) {
++            $plan = New-TestPublicVsPlan
++            $script:vsResponses = $Responses
++            $module = Get-Module AzureDevVm
++            $minutes = & $module { $script:DevBoxPublicVsMinutes }
++            & $module { $script:DevBoxPublicVsMinutes = 3 }
++            try {
++                { Invoke-DevBoxRunPlan -Plan $plan -ExpectedPlanHash $plan.planHash -EvidenceDirectory $script:applyRoot } | Should -Throw $Expected
++            }
++            finally {
++                & $module { param($m) $script:DevBoxPublicVsMinutes = $m } $minutes
++            }
++            @($script:groupNames | ForEach-Object { $_ -replace '^akadevmon-\d{8}-\d{6}-[0-9a-f]{4}-', '' } | Where-Object { $_ -like 'vs-*' }) | Should -Be $Groups
++            Should -Invoke -ModuleName AzureDevVm Invoke-DevBoxTaskGroup -Times 0 -Exactly -ParameterFilter { $Name -like '*-stage' -or $Name -like '*-smoke' -or $Name -like '*-stop' }
++        }
++
++        It 'collects the evidence on the box when the hot reload test does not finish' {
++            $plan = New-TestPublicVsPlan
++            $script:hotReloadLines = [string[]] @('HR_SDK=10.0.404', 'HR_BEFORE=HR_V1 pid 4242 ready 12.3 s')
++            { Invoke-DevBoxRunPlan -Plan $plan -ExpectedPlanHash $plan.planHash -EvidenceDirectory $script:applyRoot } |
++                Should -Throw '*The hot reload test did not finish.*The run was stopped*'
++            Should -Invoke -ModuleName AzureDevVm Invoke-DevBoxTaskGroup -Times 1 -Exactly -ParameterFilter { $Name -like '*-stop' }
++        }
++    }
++}
++
++Describe 'Dev Box bundles' {
++    BeforeAll {
++        $script:bundleMachine = '{ "schemaVersion": 1, "machine": { "target": "devbox", "profile": "profile.json", "devBox": { "name": "akadevmon-spike-02" } } }'
++        $script:bundleSmoke = '{ "test": { "id": "smoke", "kind": "playwright-smoke" } }'
++        $script:bundleProfile = Get-Content -LiteralPath (Join-Path $script:root '.agency\devbox.vsvendors.profile.json') -Raw
++
++        # Writes bundle.md (each block in a 'json akadevmon' fence, unless -Markdown is given) next to profile.json.
++        function New-TestBundle {
++            param(
++                [string[]] $Blocks = @($script:bundleMachine, $script:bundleSmoke),
++                [string] $Markdown,
++                [switch] $NoProfile
++            )
++            $directory = Join-Path $TestDrive ('bundle-' + [Guid]::NewGuid().ToString('n'))
++            New-Item -ItemType Directory -Path $directory | Out-Null
++            if (-not $NoProfile) {
++                Set-Content -LiteralPath (Join-Path $directory 'profile.json') -Value $script:bundleProfile -NoNewline
++            }
++            if (-not $PSBoundParameters.ContainsKey('Markdown')) {
++                $Markdown = (@('# Test bundle', '') + @($Blocks | ForEach-Object { '```json akadevmon'; $_; '```'; '' })) -join "`n"
++            }
++            $path = Join-Path $directory 'bundle.md'
++            Set-Content -LiteralPath $path -Value $Markdown -NoNewline
++            return $path
++        }
++    }
++
++    It 'compiles the runnable bundle to a System-only run with public Visual Studio and hot reload' {
++        $bundle = ConvertFrom-DevBoxBundle -Path (Join-Path $script:root '.agency\bundles\spike-02-ja-vs18.md')
++        $bundle.ProfilePath | Should -BeExactly (Join-Path $script:root '.agency\devbox.vsvendors.profile.json')
++        @($bundle.Tests | ForEach-Object { "$($_.id)=$($_.kind)" }) | Should -Be @('smoke=playwright-smoke', 'hot-reload=dotnet-watch-hot-reload')
++        $config = $bundle.Config
++        $config.devBox.name | Should -BeExactly 'akadevmon-spike-02'
++        $config.devBox.createIfMissing | Should -BeFalse
++        $config.devCenter.project | Should -BeExactly 'VSVendors'
++        $config.playwright.browser | Should -BeExactly 'chromium'
++        $config.playwright.headless | Should -BeFalse
++        @($config.playwright.nugetSources) | Should -Be @('https://packagefeedproxy.microsoft.io/nuget/v3/index.json')
++        @($config.dotnetSdks | ForEach-Object version) | Should -Be @('10.0.404')
++        $config.windows.displayLanguage | Should -BeExactly 'ja-JP'
++        $config.windows.timeZone | Should -BeExactly 'Tokyo Standard Time'
++        $config.visualStudio.channel | Should -BeExactly 'Release'
++        $config.visualStudio.edition | Should -BeExactly 'Enterprise'
++        @($config.visualStudio.workloads) | Should -Be @('Microsoft.VisualStudio.Workload.ManagedDesktop')
++        @($config.visualStudio.languagePacks) | Should -Be @('en-US', 'ja-JP')
++        $config.visualStudio.PSObject.Properties.Name | Should -Not -Contain 'version'
++        $config.hotReload.port | Should -Be 5199
++        $config.timeouts.taskMinutes | Should -Be 20
++
++        $plan = New-DevBoxPlan -Config $config -VisualStudioTarget (New-TestPublicVsTarget) -DotnetSdks (Resolve-DevBoxDotnetSdk -Config $config -Offline)
++        $plan.mode | Should -BeExactly 'system'
++        $plan.visualStudio.installationPath | Should -BeExactly $script:testVsPath
++        $plan.hotReload.port | Should -Be 5199
++    }
++
++    It 'reads only the blocks tagged json akadevmon, including a one-element NuGet source list' {
++        $markdown = @(
++            '# Bundle'
++            '````markdown'
++            '```json akadevmon'
++            '{ "machine": { "target": "azureVm" } }'
++            '```'
++            '````'
++            '```json'
++            '{ "ignored": true }'
++            '```'
++            '```json akadevmon'
++            $script:bundleMachine
++            '```'
++            '~~~json akadevmon'
++            '{ "test": { "id": "smoke", "kind": "playwright-smoke", "headless": true, "nugetSources": ["https://packagefeedproxy.microsoft.io/nuget/v3/index.json"] } }'
++            '~~~'
++            '```json akadevmon'
++            '{ "test": { "id": "hot-reload", "kind": "dotnet-watch-hot-reload" } }'
++            '```'
++        ) -join "`n"
++        $bundle = ConvertFrom-DevBoxBundle -Path (New-TestBundle -Markdown $markdown)
++        $bundle.Config.playwright.headless | Should -BeTrue
++        @($bundle.Config.playwright.nugetSources) | Should -Be @('https://packagefeedproxy.microsoft.io/nuget/v3/index.json')
++        $bundle.Config.hotReload.port | Should -Be 5199
++        $bundle.Config.PSObject.Properties.Name | Should -Not -Contain 'visualStudio'
++        @($bundle.Tests | ForEach-Object id) | Should -Be @('smoke', 'hot-reload')
++    }
++
++    It 'refuses <Case>' -ForEach @(
++        @{ Case = 'a key in two blocks'; Expected = "*'machine' is already defined in an earlier block*"; Blocks = @('{ "schemaVersion": 1, "machine": { "target": "devbox", "profile": "profile.json", "devBox": { "name": "a" } } }', '{ "machine": { "target": "devbox" } }', '{ "test": { "id": "smoke", "kind": "playwright-smoke" } }') }
++        @{ Case = 'an unknown key'; Expected = "*unknown key 'extra' in the bundle*"; Add = '{ "extra": 1 }' }
++        @{ Case = 'an Azure VM'; Expected = '*machine.azureVm is not supported yet*'; Machine = '{ "target": "devbox", "profile": "profile.json", "devBox": { "name": "a" }, "azureVm": {} }' }
++        @{ Case = 'an Azure VM target'; Expected = "*machine.target 'azureVm' is not supported yet*"; Machine = '{ "target": "azureVm", "profile": "profile.json", "devBox": { "name": "a" } }' }
++        @{ Case = 'a Dev Box pool'; Expected = '*machine.devBox.pool is not supported yet*'; Machine = '{ "target": "devbox", "profile": "profile.json", "devBox": { "name": "a", "pool": "p" } }' }
++        @{ Case = 'a Dev Box reset'; Expected = '*machine.devBox.reset is not supported yet*'; Machine = '{ "target": "devbox", "profile": "profile.json", "devBox": { "name": "a", "reset": true } }' }
++        @{ Case = 'creating the Dev Box'; Expected = '*createIfMissing is not supported yet*'; Machine = '{ "target": "devbox", "profile": "profile.json", "devBox": { "name": "a", "createIfMissing": true } }' }
++        @{ Case = 'a missing profile'; Expected = "*machine.profile 'other.json' was not found*"; Machine = '{ "target": "devbox", "profile": "other.json", "devBox": { "name": "a" } }' }
++        @{ Case = 'internal Visual Studio int.main'; Expected = "*visualStudio.channel 'int.main' is not supported yet*"; Add = '{ "visualStudio": { "majorVersion": 18, "channel": "int.main", "edition": "Enterprise", "workloads": ["Microsoft.VisualStudio.Workload.ManagedDesktop"] } }' }
++        @{ Case = 'internal Visual Studio IntPreview'; Expected = "*visualStudio.channel 'IntPreview' is not supported yet*"; Add = '{ "visualStudio": { "majorVersion": 18, "channel": "IntPreview", "edition": "Enterprise", "workloads": ["Microsoft.VisualStudio.Workload.ManagedDesktop"] } }' }
++        @{ Case = 'a pinned Visual Studio version'; Expected = "*visualStudio.version '18.12.1' is not supported yet*"; Add = '{ "visualStudio": { "majorVersion": 18, "channel": "Release", "version": "18.12.1", "edition": "Enterprise", "workloads": ["Microsoft.VisualStudio.Workload.ManagedDesktop"] } }' }
++        @{ Case = 'recommended Visual Studio components'; Expected = '*visualStudio.includeRecommended is not supported yet*'; Add = '{ "visualStudio": { "majorVersion": 18, "channel": "Release", "edition": "Enterprise", "workloads": ["Microsoft.VisualStudio.Workload.ManagedDesktop"], "includeRecommended": true } }' }
++        @{ Case = 'a Windows SDK'; Expected = '*sdks.windowsSdk is not supported yet*'; Add = '{ "sdks": { "dotnet": [{ "channel": "10.0", "version": "10.0.404" }], "windowsSdk": "10.0.26100" } }' }
++        @{ Case = 'an SDK quality'; Expected = '*quality is not supported yet*'; Add = '{ "sdks": { "dotnet": [{ "channel": "10.0", "version": "10.0.404", "quality": "daily" }] } }' }
++        @{ Case = 'input methods'; Expected = '*windows.inputMethods is not supported yet*'; Add = '{ "windows": { "displayLanguage": "ja-JP", "inputMethods": ["ja-JP"] } }' }
++        @{ Case = 'a dotnet test'; Expected = "*kind 'dotnet-test' is not supported yet*"; Add = '{ "test": { "id": "unit", "kind": "dotnet-test" } }' }
++        @{ Case = 'an agent test'; Expected = "*kind 'agent' is not supported yet*"; Add = '{ "test": { "id": "agent", "kind": "agent" } }' }
++        @{ Case = 'an unknown test kind'; Expected = "*unknown kind 'ui-test'*"; Add = '{ "test": { "id": "ui", "kind": "ui-test" } }' }
++        @{ Case = 'Edge'; Expected = "*browser 'msedge' is not supported yet*"; Blocks = @('{ "schemaVersion": 1, "machine": { "target": "devbox", "profile": "profile.json", "devBox": { "name": "a" } } }', '{ "test": { "id": "smoke", "kind": "playwright-smoke", "browser": "msedge" } }') }
++        @{ Case = 'a test source'; Expected = '*.source is not supported yet*'; Add = '{ "test": { "id": "hot-reload", "kind": "dotnet-watch-hot-reload", "source": { "repo": "x" } } }' }
++        @{ Case = 'hibernating after the run'; Expected = "*run.afterRun 'hibernate' is not supported yet*"; Add = '{ "run": { "afterRun": "hibernate" } }' }
++        @{ Case = 'Visual Studio retries'; Expected = '*run.vsMaxAttempts is not supported yet*'; Add = '{ "run": { "vsMaxAttempts": 2 } }' }
++        @{ Case = 'turning off the secret scan'; Expected = '*run.secretScan can only be true*'; Add = '{ "run": { "secretScan": false } }' }
++        @{ Case = 'a smoke test that is not first'; Expected = '*listed first*'; Blocks = @('{ "schemaVersion": 1, "machine": { "target": "devbox", "profile": "profile.json", "devBox": { "name": "a" } } }', '{ "test": { "id": "hot-reload", "kind": "dotnet-watch-hot-reload" } }', '{ "test": { "id": "smoke", "kind": "playwright-smoke" } }') }
++        @{ Case = 'two smoke tests'; Expected = '*listed first*'; Add = '{ "test": { "id": "smoke-2", "kind": "playwright-smoke" } }' }
++        @{ Case = 'no smoke test'; Expected = '*a playwright-smoke test is required*'; Blocks = @('{ "schemaVersion": 1, "machine": { "target": "devbox", "profile": "profile.json", "devBox": { "name": "a" } } }') }
++        @{ Case = 'a test id with capitals'; Expected = "*id 'Smoke_1' must match*"; Blocks = @('{ "schemaVersion": 1, "machine": { "target": "devbox", "profile": "profile.json", "devBox": { "name": "a" } } }', '{ "test": { "id": "Smoke_1", "kind": "playwright-smoke" } }') }
++        @{ Case = 'a test id used twice'; Expected = "*test id 'smoke' is used twice*"; Add = '{ "test": { "id": "smoke", "kind": "dotnet-watch-hot-reload" } }' }
++        @{ Case = 'two hot reload tests'; Expected = '*Only one dotnet-watch-hot-reload test*'; Add = '{ "test": { "id": "hr-1", "kind": "dotnet-watch-hot-reload" } }', '{ "test": { "id": "hr-2", "kind": "dotnet-watch-hot-reload" } }' }
++        @{ Case = 'schema version 2'; Expected = '*schemaVersion must be 1*'; Blocks = @('{ "schemaVersion": 2, "machine": { "target": "devbox", "profile": "profile.json", "devBox": { "name": "a" } } }', '{ "test": { "id": "smoke", "kind": "playwright-smoke" } }') }
++        @{ Case = 'a schema version string'; Expected = '*schemaVersion must be 1*'; Blocks = @('{ "schemaVersion": "1", "machine": { "target": "devbox", "profile": "profile.json", "devBox": { "name": "a" } } }', '{ "test": { "id": "smoke", "kind": "playwright-smoke" } }') }
++        @{ Case = 'invalid JSON'; Expected = '*the block is not valid JSON*'; Add = '{ "run": ' }
++        @{ Case = 'a JSON array block'; Expected = '*the block must be a JSON object*'; Add = '[1, 2]' }
++        @{ Case = 'a privileged hot reload port'; Expected = '*schema*'; Add = '{ "test": { "id": "hot-reload", "kind": "dotnet-watch-hot-reload", "port": 80 } }' }
++    ) {
++        $blocks = if ($Blocks) { $Blocks }
++        elseif ($Machine) { @("{ `"schemaVersion`": 1, `"machine`": $Machine }", $script:bundleSmoke) }
++        else { @($script:bundleMachine, $script:bundleSmoke) + @($Add) }
++        { ConvertFrom-DevBoxBundle -Path (New-TestBundle -Blocks $blocks) } | Should -Throw $Expected
++    }
++
++    It 'refuses a bundle with <Case>' -ForEach @(
++        @{ Case = 'another akadevmon tag'; Expected = "*info string is 'json akadevmon-v2'. Only blocks tagged exactly 'json akadevmon' are read*"; Markdown = "``````json akadevmon-v2`n{}`n``````" }
++        @{ Case = 'an unclosed block'; Expected = '*Bundle line 2: the fenced block is not closed*'; Markdown = "# Bundle`n``````json akadevmon`n{}" }
++        @{ Case = 'no blocks'; Expected = "*has no 'json akadevmon' blocks*"; Markdown = "# Bundle`n``````json`n{}`n``````" }
++        @{ Case = 'no profile'; Expected = "*machine.profile 'profile.json' was not found*"; Markdown = $null }
++    ) {
++        $path = if ($Markdown) { New-TestBundle -Markdown $Markdown } else { New-TestBundle -NoProfile }
++        { ConvertFrom-DevBoxBundle -Path $path } | Should -Throw $Expected
++    }
++
++    It 'takes exactly one of -ConfigPath or -Bundle in the entry point' -ForEach @(
++        @{ Case = 'both'; Arguments = { @('-ConfigPath', $script:devBoxSystemExamplePath, '-Bundle', (New-TestBundle), '-Plan', '-Offline') } }
++        @{ Case = 'neither'; Arguments = { @('-Plan', '-Offline') } }
++    ) {
++        $arguments = & $Arguments
++        $output = @(& ([Environment]::ProcessPath) -NoProfile -File (Join-Path $script:root 'scripts\Invoke-DevBoxRun.ps1') @arguments 2>&1 | ForEach-Object { [string] $_ })
++        $LASTEXITCODE | Should -Not -Be 0
++        ($output -join "`n") | Should -Match 'Give exactly one of -ConfigPath or -Bundle\.'
++    }
++
++    It 'prints the plan of a bundle from the entry point' {
++        $hotReload = '{ "test": { "id": "hot-reload", "kind": "dotnet-watch-hot-reload", "port": 5300 } }'
++        $path = New-TestBundle -Blocks @($script:bundleMachine, $script:bundleSmoke, $hotReload)
++        $output = @(& ([Environment]::ProcessPath) -NoProfile -File (Join-Path $script:root 'scripts\Invoke-DevBoxRun.ps1') -Bundle $path -Plan -Offline 2>&1 | ForEach-Object { [string] $_ })
++        $LASTEXITCODE | Should -Be 0
++        $output | Should -Contain "Bundle: $path (profile $(Join-Path (Split-Path -Parent $path) 'profile.json'))"
++        $output | Should -Contain 'Tests: smoke (playwright-smoke), hot-reload (dotnet-watch-hot-reload)'
++        $output | Should -Contain 'Mode: System-only (no user session)'
++        $output | Should -Contain 'Visual Studio: not part of this run'
++        $output | Should -Contain 'Hot reload: dotnet watch test on port 5300 (HR_V1 -> HR_V2 in the same process)'
++        $expected = (ConvertFrom-DevBoxBundle -Path $path).Config
++        $planHash = (New-DevBoxPlan -Config $expected -VisualStudioTarget (Resolve-DevBoxVisualStudioTarget -Config $expected -Offline) -DotnetSdks (Resolve-DevBoxDotnetSdk -Config $expected -Offline)).planHash
++        $output | Should -Contain "Plan hash: $planHash"
+     }
+ }
+ 
+@@ -1998,12 +2584,21 @@ Describe 'Dev Box scripts' {
+ 
+     It 'never start the Visual Studio Installer from a System-only script' {
+         $scripts = & (Get-Module AzureDevVm) { $script:DevBoxSystemScripts }
+-        foreach ($key in @('Initialize', 'Write', 'Smoke', 'Complete', 'Read', 'Sdk', 'Language', 'Locale')) {
++        foreach ($key in @('Initialize', 'Write', 'Smoke', 'Complete', 'Read', 'Sdk', 'Language', 'Locale', 'HotReload')) {
+             $text = Get-Content -LiteralPath (Join-Path $script:root $scripts[$key]) -Raw
+             $text | Should -Not -Match '(?i)setup\.exe|vs_installer|vs_[a-z]+\.exe' -Because "$($scripts[$key]) runs as SYSTEM in System-only runs"
+         }
+     }
+ 
++    It 'install public Visual Studio only as a new instance with the bootstrapper' {
++        $scripts = & (Get-Module AzureDevVm) { $script:DevBoxSystemScripts }
++        $text = Get-Content -LiteralPath (Join-Path $script:root $scripts['VisualStudio']) -Raw
++        $text | Should -Not -Match '(?i)setup\.exe|vs_installer' -Because 'only the verified bootstrapper may run as SYSTEM'
++        $text | Should -Match ([regex]::Escape('$arguments = "--installPath'))
++        $text | Should -Not -Match "(?i)['`"](modify|update|repair)\s+--" -Because 'an existing instance is never changed'
++        $text | Should -Match 'Modifying or repairing an instance is not supported yet\.'
++    }
++
+     It 'refuse to run the Visual Studio Installer as SYSTEM before it is touched' {
+         $helper = Get-Content -LiteralPath (Join-Path $script:root 'scripts\devbox\Invoke-VsElevated.ps1') -Raw
+         $refusal = $helper.IndexOf("GetCurrent().IsSystem) { throw 'The Visual Studio Installer must never run as SYSTEM on Dev Box.' }", [StringComparison]::Ordinal)

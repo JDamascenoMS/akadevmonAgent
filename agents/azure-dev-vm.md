@@ -87,7 +87,7 @@ Test runs need a VM provisioned with `interactiveTestSession` enabled and an `ev
 A Dev Box run uses an existing Microsoft Dev Box of the signed-in user instead of a VM. `playwright.browser` selects the mode:
 
 - **`msedge`, a user-session run:** GitHub Copilot CLI runs on the box unattended, as that user, and follows a generated handoff.
-- **`chromium`, a System-only run:** every step runs as SYSTEM, with no user session, Copilot CLI, or GitHub token. It can install pinned .NET SDKs and a Windows language with machine-wide localization. It then runs the smoke test in Playwright's bundled Chromium. It never installs Visual Studio. No System-only run has been done on a box yet.
+- **`chromium`, a System-only run:** every step runs as SYSTEM, with no user session, Copilot CLI, or GitHub token. It can install pinned .NET SDKs and a Windows language with machine-wide localization. It then runs the smoke test in Playwright's bundled Chromium. It never installs Visual Studio. One System-only run has passed on a box so far.
 
 In both modes, the host verifies the result itself.
 

@@ -233,7 +233,7 @@ Blobs are never deleted by this tool. Use a lifecycle management rule on the `te
 - Every step is a customization task that runs as SYSTEM. The box needs no signed-in session, and no Copilot CLI or GitHub token is used.
 - They can install pinned .NET SDKs and a Windows language with machine-wide localization. They then build the smoke project and run it in Playwright's bundled Chromium, headed or headless.
 - They never install Visual Studio.
-- No System-only run has been done on a box yet; see [Not yet verified on a box](#not-yet-verified-on-a-box).
+- A System-only run passed on a box in December 2026; see [Not yet verified on a box](#not-yet-verified-on-a-box) for what is still open.
 
 Each configuration selects one target with `target`. The VM path above is unchanged.
 
@@ -452,16 +452,24 @@ These are still open:
 - **The `latest` build version.** It is read from the channel manifest's `info.buildVersion`, and only major version 18 is supported.
 - **Leftover customization groups.** Groups accumulate on the box; this tool does not delete them. Each status or fetch task adds roughly a minute.
 - **The smoke project's dependencies.** It pins Microsoft.Playwright, but its transitive packages are not locked. Without `dotnetSdks`, it builds with whichever .NET SDK the box has.
-- **System-only runs.** No System-only run of this tool has been done on a box. The code is covered only by tests against a mocked Azure CLI. On `akadevmon-spike-02` in December 2026, separate spike scripts proved the pieces, each as a SYSTEM customization task:
-  - Bundled Chromium as SYSTEM: `install chromium` took 14 seconds, and headed and headless runs in session 0 saved a screenshot, a video and a trace. Edge exited with code 1002.
+- **System-only runs.** On 2026-12-06 a System-only run of this tool, with `.agency/devbox.system.example.json`, passed all checks on `akadevmon-spike-02` in about 15 minutes:
+  - The ja-JP language pack was already on the box, so the language step finished at once.
+  - The machine localization was applied and the box restarted. The settings read back as ja-JP and Tokyo Standard Time for SYSTEM, the welcome screen and new users.
+  - After the restart, the next customization group stayed `NotStarted` until the second nudge, about 4 minutes after the box came back. No escalation restart was needed.
+  - .NET SDK 10.0.404 was already present.
+  - The smoke project restored from the NuGet feed proxy and built with that SDK. It ran headed in Playwright's bundled Chromium as SYSTEM and saved a screenshot, a video and a trace.
+
+  Separate spike scripts, each run as a SYSTEM customization task on the same box, proved the steps the run skipped:
+  - Bundled Chromium as SYSTEM: `install chromium` took 14 seconds. Edge exited with code 1002.
   - .NET SDK 10.0.404 installed in 49 seconds, next to the image's SDK.
-  - The ja-JP language pack installed in 14.6 minutes in a detached task. The machine localization was applied, verified after a restart, and reverted.
+  - The ja-JP language pack installed in 14.6 minutes in a detached task.
   - The NuGet feed proxy worked anonymously when nuget.org failed.
 
   Still unproven:
   - That the first sign-in shows the configured display language.
-  - What happens when the box restarts during the language install.
-  - The nudge and restart thresholds, which come from three boots.
+  - A language pack install from scratch within a run, and what happens when the box restarts during it.
+  - The escalation restart.
+  - The nudge and restart thresholds, which come from four boots.
   - The customization task time limit.
 
 ## Run through Agency

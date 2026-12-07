@@ -14,8 +14,9 @@ This folder lets you continue on another machine. The work came from a local Cop
   - `185cf90`: the code.
   - `5fc7512`: the tests, with a mocked az.
   - `c2c4abb`: README and agent docs.
+  - `8816ddb`: fix for the language checks, found in the first live run.
 
-  They are on the local branch `v-jdamasceno-finish-system-only-devbox-wip`, which is not pushed yet. The code is finished and tested offline (477/477 Pester tests), **but it has never run live** (see "Code state").
+  `origin/main` is at `bf86530` (up to the handoff update). `8816ddb` and this handoff update are on the local branch `v-jdamasceno-finish-system-only-devbox-wip` and are not pushed yet. The first live System-only run on spike-02 **passed** after the fix (see "Live System-only run").
 - **Docs in this folder:**
   - `plan-internal-vs-headed-playwright.md`: the main living plan (design, phases, decisions, spike-01 results).
   - `akadevmon-bundle.example.md`: the proposed declarative bundle (machine → Windows and localization → SDK → VS → tests). The appendix lists what PR #2 supports and what spike-02 proved.
@@ -41,7 +42,7 @@ This folder lets you continue on another machine. The work came from a local Cop
 - Every item has tests with a mocked az (see "Tests written").
 - The smoke project compiles.
 - `README.md` and both agent docs describe both modes.
-- Nothing from these commits has run live.
+- A live System-only run passed on spike-02 on 2026-12-06 (see "Live System-only run").
 
 `playwright.browser` selects the mode: `chromium` is a System-only run (no user session, no Copilot CLI), and `msedge` is the existing user-session run.
 
@@ -164,18 +165,51 @@ A mutation check made 9 temporary changes to the module and box scripts. The tes
 pwsh -NoProfile -Command "Import-Module Pester -MinimumVersion 5.0; Invoke-Pester -Path ./tests -Output Detailed"
 ```
 
-At `c2c4abb`, with Pester 6.1.0 on PowerShell 7.7:
-- **477/477 passed** in about 90 s.
+At `8816ddb`, with Pester 6.1.0 on PowerShell 7.7:
+- **480/480 passed** in about 90 s.
 - `Invoke-AzureDevVm.Tests.ps1`: 289.
-- `Invoke-DevBoxRun.Tests.ps1`: 188.
+- `Invoke-DevBoxRun.Tests.ps1`: 191.
 
 If you run the suite from a harness that leaves stdin open, give it stdin from an empty file (for example `Start-Process -RedirectStandardInput`). Otherwise the tests that start `powershell.exe` can hang.
 
+### Live System-only run (spike-02, 2026-12-06)
+
+Command: `scripts/Invoke-DevBoxRun.ps1 -ConfigPath .agency/devbox.system.example.json -Plan`, then `-Apply -ExpectedPlanHash <hash>`. The box was Running, with the ja-JP pack already installed and localization reverted to en-US/UTC. Nobody had signed in.
+
+**Run 1 (`20261206-235045-ec6b`, at `bf86530`) failed in the language step after about 7 min:** "The ja-JP language pack install stopped before it finished 3 times."
+- **Cause:** as SYSTEM under Windows PowerShell 5.1, `Get-InstalledLanguage` writes its whole `List` as one pipeline object.
+  - `Test-LanguageInstalled` read `LanguageId` as `en-US ja-JP und-Jpan` and never matched.
+  - Every status reported `interrupted`, even though the detached task logged `DONE` after 7 s.
+- `Set-DevBoxLocale.ps1` had the same pattern and would have thrown "not installed" in apply mode.
+- **Fix (`8816ddb`):** both scripts unroll the list. A `DONE` without the pack now reports `failed`, with the installed languages in a NOTE, instead of retrying. New tests run the scripts under Windows PowerShell 5.1 with a mock that returns the box's real shape.
+
+**Run 2 (`20261207-000914-7443`, at `8816ddb`) passed all 9 checks in 15 min:** facts, smoke, dotnet-sdk, windows-locale, playwright-png, playwright-webm, playwright-zip, playwright-result and secret-scan.
+
+| Step | Took | Result |
+|---|---|---|
+| Language pack | 51 s | `done` at the first start (pack already installed) |
+| Locale apply | 21 s | `LOCALE_APPLIED` |
+| Restart and verify | 8 min | Restart about 3.7 min. Then the verify group stuck at `NotStarted`; see the escalation below. Read back: ja-JP, UI `ja`, Tokyo Standard Time, welcome screen and new users ja-JP, no reboot pending. |
+| Init | 39 s | `SYSTEM_OK` |
+| .NET SDK | 51 s | `SDK_PRESENT=10.0.404` |
+| Stage | 61 s | 4 files |
+| Smoke | 72 s | Build, Chromium install and smoke all exit 0. Headed Chromium 159 as SYSTEM, playwright.dev returned 200, PNG, video and trace saved. |
+| Complete and fetch | 1 min 56 s | Evidence in 2 chunks, SHA-256 checked |
+
+**Escalation:** it triggered after the planned restart.
+- At 00:14:11Z the host queued nudge `-n1` because the box had just booted.
+- The verify group was still `NotStarted` after 3 min, so the host queued `-n2` at 00:17:37Z.
+- Verify finished by 00:18:30Z. No escalation restart was needed.
+
+The host logs are in `host/escalations.log` of the run's evidence folder. The evidence stayed on the host that ran it and is not in the repo.
+
 ### Unproven
 
-- The escalation thresholds come from 3 boots.
+- The escalation thresholds come from 3 boots plus run 2. Only the nudge path has run live; the escalation restart has not.
+- A fresh language pack install through the run (the `running` polls) has not run live, because spike-02 already had the pack. The spike proved the detached install separately.
 - A restart during the language install is untested.
 - The customization-task time limit is unknown.
+- That the first sign-in shows a Japanese UI.
 
 ## The work in progress (spec)
 
@@ -226,8 +260,8 @@ These are the Dev Box product gaps found on spike-02 (evidence in `test-plan-bun
 
 - **`akadevmon-spike-02`** (Dev Center project `VSVendors`; endpoint in `.agency/devbox.system.example.json`). It is **Running**, and nobody has ever signed in to it.
   - Installed: Windows 11 Ent 25H2; VS IntPreview 18.15.12505.45 (complete, launchable); .NET SDK 11.0.100 and pinned 10.0.404; the ja-JP language pack.
-  - Localization was **reverted** to en-US/UTC.
-  - Probe leftovers removed; only `C:\ProgramData\akadevmon\probe\locmachine-orig.json` is left.
+  - Localization is **ja-JP** (system locale, display language, formats, Tokyo Standard Time) for the machine, the welcome screen and new users. Live run 2 set it, and nobody has signed in since. The next sign-in is the first one, which checks whether the UI is Japanese.
+  - Leftovers: `C:\ProgramData\akadevmon\probe\locmachine-orig.json` and the run 2 files under `C:\ProgramData\akadevmon`.
   - **Billing:** the pool has `stopOnNoConnect` disabled, so the box runs until the scheduled stop (2026-12-08 06:00Z). Hibernate it when you're done: `az devcenter dev dev-box hibernate`.
   - The quota is full (4 boxes). **Never delete a box without asking.**
 - `akadevmon-spike-01` was deleted.
@@ -242,13 +276,17 @@ These are the Dev Box product gaps found on spike-02 (evidence in `test-plan-bun
 - **`delay-action`** on the scheduled stop only works within 24 h of it (`DevBoxActionPreferenceUpdateNotInAllowedTimeWindow`).
 - **Commands:** the Dev Center task command limit is about 7,500 characters; the spike harness gzip+base64-encodes scripts to fit. A `dev-box restart` takes 3–4 min.
 - **SYSTEM's temp** on 24H2+ is `C:\Windows\SystemTemp`; VS installer logs written as SYSTEM go there.
+- **`Get-InstalledLanguage` as SYSTEM** (Windows PowerShell 5.1) writes its whole list as one object. Unroll it (`| ForEach-Object { $_ }`) before reading `LanguageId`. After the restart, `Get-SystemPreferredUILanguage` reports `ja`, not `ja-JP`.
 - **`customization-task show-logs`** can return 204 No Content for a while after a group completes; retry it.
 - **Azure VM lead:** the VS installer tries a managed identity first. A VM managed identity with read access to the drop might allow an unattended internal install (Wave 3).
 
 ## Next steps
 
-1. ~~Finish the work in progress above, then fix and add the Pester tests (mocked az; no live calls).~~ Done; see "Code state". A first live System-only run (for example `.agency/devbox.system.example.json`) still has to prove the flow and the items under "Unproven".
-2. **Needs one connect to spike-02.** Sign in, open the VS Installer and sign in there, then disconnect without signing out. Then run the user-session tests: 0.1 resume and product run, 1.1 int.main install, 0.4 user part, 0.6 UI capture, 1.3.
+1. ~~Finish the work in progress above, then fix and add the Pester tests (mocked az; no live calls).~~ Done; see "Code state". ~~Prove it with a live System-only run.~~ Run 2 passed; see "Live System-only run". `8816ddb` still needs a push.
+2. **Needs one connect to spike-02.**
+   - First check that the first sign-in shows a Japanese UI.
+   - Open the VS Installer and sign in there, then disconnect without signing out.
+   - Then run the user-session tests: 0.1 resume and product run, 1.1 int.main install, 0.4 user part, 0.6 UI capture, 1.3.
 3. Write the bundle parser and schema (`akadevmon-bundle.example.md`).
 4. Remaining waves:
    - 0.5 needs an Azure DevOps repo.

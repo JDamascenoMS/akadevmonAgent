@@ -1,9 +1,9 @@
-# akadevmon bundle: public VS 18 on Japanese Windows, Chromium smoke and dotnet watch hot reload
+# akadevmon bundle: new Dev Box with public VS 18 on Japanese Windows, Chromium smoke and dotnet watch hot reload
 
 > **Runnable bundle v1.** Every item here has been proven on Dev Box with nobody signed in. Everything runs as SYSTEM customization tasks; the box is never signed in to.
 >
 > - **What the host reads:** only the fenced blocks tagged `json akadevmon`. Their top-level keys are merged (a duplicate key is an error); each `test` block adds one test, in file order.
-> - **Not supported yet** (the plan fails with a clear message): creating or resetting a box, internal VS channels (`int.main`, `IntPreview`), a pinned VS version, Edge or headed-in-a-session tests, `dotnet-test` and `agent` tests, test sources from repos, `windowsSdk`, and any `afterRun` other than `keep`.
+> - **Not supported yet** (the plan fails with a clear message): resetting a box, internal VS channels (`int.main`, `IntPreview`), a pinned VS version, Edge or headed-in-a-session tests, `dotnet-test` and `agent` tests, test sources from repos, `windowsSdk`, and any `afterRun` other than `keep`.
 >
 > Run it: see "Run a bundle yourself" in `README.md`.
 
@@ -15,12 +15,14 @@
   "machine": {
     "target": "devbox",
     "profile": "../devbox.vsvendors.profile.json",
-    "devBox": { "name": "akadevmon-spike-02" }
+    "devBox": { "name": "akadevmon-spike-03", "pool": "VSVendors", "createIfMissing": true }
   }
 }
 ```
 
-- The box must already exist in the profile's Dev Center project (`VSVendors`). The run starts it if it is stopped or hibernated.
+- **`createIfMissing: true`:** if the box does not exist, Apply creates it in `pool` (here `VSVendors`: the `vs-vendors` image, Windows 11 Enterprise 25H2, 16 vCPU, 64 GB) and waits up to 90 minutes for it to be provisioned. It is billed from then on. Apply never deletes it, also when a later step fails.
+- If the box already exists, it is used as it is (started if it is stopped or hibernated). A box that is still being created is waited for.
+- The plan checks read-only that the pool exists and that you have a free Dev Box slot in the project (`VSVendors` allows 4 per user).
 - `profile` is relative to this file. It holds only the tenant and the Dev Center endpoint and project.
 
 ## 2. Windows

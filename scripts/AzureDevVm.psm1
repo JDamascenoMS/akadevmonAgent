@@ -2341,6 +2341,10 @@ $script:DevBoxMaxRestarts = 2
 $script:DevBoxLanguageMinutes = 60
 $script:DevBoxLanguagePollSeconds = 60
 $script:DevBoxLanguageMaxStarts = 3
+# 'dev-box create' runs with --no-wait; apply polls the provisioning state.
+$script:DevBoxCreateMinutes = 90
+$script:DevBoxCreatePollSeconds = 60
+$script:DevBoxProvisioningWaitStates = @('Creating', 'Provisioning', 'Updating', 'Starting', 'Stopping')
 # nuget.org failed with a TLS HandshakeFailure from Dev Box on 2026-12-06; this proxy worked anonymously.
 $script:DevBoxDefaultNugetSource = 'https://packagefeedproxy.microsoft.io/nuget/v3/index.json'
 $script:DevBoxDotnetReleasesIndex = 'https://builds.dotnet.microsoft.com/dotnet/release-metadata/releases-index.json'
@@ -2616,9 +2620,17 @@ function ConvertFrom-DevBoxBundle {
     if ($machine.target -cne 'devbox') {
         throw "Bundle: machine.target '$($machine.target)' is not supported yet; only devbox."
     }
-    Assert-DevBoxBundleKey -Object $machine.devBox -Where 'machine.devBox' -Allowed @('name', 'createIfMissing') -NotYet @('pool', 'reset') -Required @('name')
-    if ($null -ne (Get-PropertyValue $machine.devBox 'createIfMissing') -and $machine.devBox.createIfMissing -ne $false) {
-        throw 'Bundle: machine.devBox.createIfMissing is not supported yet; the box must already exist.'
+    Assert-DevBoxBundleKey -Object $machine.devBox -Where 'machine.devBox' -Allowed @('name', 'pool', 'createIfMissing') -NotYet @('reset') -Required @('name')
+    $createIfMissing = Get-PropertyValue $machine.devBox 'createIfMissing'
+    if ($null -eq $createIfMissing) {
+        $createIfMissing = $false
+    }
+    elseif ($createIfMissing -isnot [bool]) {
+        throw 'Bundle: machine.devBox.createIfMissing must be true or false.'
+    }
+    $pool = Get-PropertyValue $machine.devBox 'pool'
+    if ($createIfMissing -and [string]::IsNullOrWhiteSpace([string] $pool)) {
+        throw 'Bundle: machine.devBox.pool is required when createIfMissing is true.'
     }
 
     $profilePath = [System.IO.Path]::GetFullPath([string] $machine.profile, (Split-Path -Parent $bundlePath))
@@ -2638,7 +2650,10 @@ function ConvertFrom-DevBoxBundle {
         target        = 'devbox'
         tenantId      = $profileConfig.tenantId
         devCenter     = $profileConfig.devCenter
-        devBox        = [ordered]@{ name = $machine.devBox.name; createIfMissing = $false }
+        devBox        = [ordered]@{ name = $machine.devBox.name; createIfMissing = $createIfMissing }
+    }
+    if ($null -ne $pool) {
+        $config.devBox.pool = $pool
     }
 
     $windows = Get-PropertyValue $bundle 'windows'
@@ -3445,6 +3460,54 @@ function Get-DevBoxState {
     return $text | ConvertFrom-Json -Depth 20
 }
 
+function Wait-DevBoxProvisioned {
+    param(
+        [Parameter(Mandatory)][pscustomobject] $Context,
+        [AllowNull()][object] $Box,
+        [switch] $JustCreated
+    )
+
+    $name = $Context.DevBoxName
+    $maxPolls = [Math]::Max(1, [int] [Math]::Ceiling($script:DevBoxCreateMinutes * 60 / [Math]::Max(1, $script:DevBoxCreatePollSeconds)))
+    $watch = [System.Diagnostics.Stopwatch]::StartNew()
+    $lastState = $null
+    for ($poll = 0; ; $poll++) {
+        if ($null -eq $Box) {
+            # The new box can take a moment to appear after 'create --no-wait' returns.
+            if (-not $JustCreated -or $poll -ge 3) {
+                throw "Dev Box '$name' was not found after it was created."
+            }
+            $state = 'NotFound'
+        }
+        else {
+            $state = [string] (Get-PropertyValue $Box 'provisioningState')
+            if ($state -in @('Succeeded', 'ProvisionedWithWarning')) {
+                if ($null -ne $lastState) {
+                    Write-Information ("Dev Box {0} is provisioned ({1}) after {2:0.0} minutes." -f $name, $state, $watch.Elapsed.TotalMinutes)
+                }
+                return $Box
+            }
+            if ($state -notin $script:DevBoxProvisioningWaitStates) {
+                $detail = ''
+                $boxError = Get-PropertyValue $Box 'error'
+                if ($boxError) {
+                    $detail = ": $(Get-PropertyValue $boxError 'code') $(Get-PropertyValue $boxError 'message')".TrimEnd().TrimEnd('.')
+                }
+                throw "Dev Box '$name' is not ready (provisioning state '$state')$detail. Apply does not delete or repair it; check it in the developer portal."
+            }
+        }
+        if ($state -cne $lastState) {
+            Write-Information ("Dev Box {0} provisioning state: {1} (after {2:0.0} minutes)." -f $name, $state, $watch.Elapsed.TotalMinutes)
+            $lastState = $state
+        }
+        if ($poll -ge $maxPolls) {
+            throw "Dev Box '$name' was still '$state' after $($script:DevBoxCreateMinutes) minutes. Apply left it as it is; once it is ready, apply the same plan again to adopt it."
+        }
+        Wait-DevBoxInterval -Seconds $script:DevBoxCreatePollSeconds
+        $Box = Get-DevBoxState -Context $Context
+    }
+}
+
 function Start-DevBoxIfNeeded {
     param(
         [Parameter(Mandatory)][pscustomobject] $Context,
@@ -3453,23 +3516,23 @@ function Start-DevBoxIfNeeded {
 
     $created = $false
     $started = $false
+    $waited = $false
+    $watch = [System.Diagnostics.Stopwatch]::StartNew()
     $box = Get-DevBoxState -Context $Context
     if ($null -eq $box) {
         if (-not $Plan.devBox.createIfMissing) {
             throw "Dev Box '$($Context.DevBoxName)' does not exist in project '$($Context.Project)' for the signed-in user."
         }
-        Write-Information "Creating Dev Box $($Context.DevBoxName) in pool $($Plan.devBox.pool)."
+        Write-Information "Creating Dev Box $($Context.DevBoxName) in pool $($Plan.devBox.pool); waiting up to $($script:DevBoxCreateMinutes) minutes for it to be provisioned."
         $null = Invoke-AzCommand -Arguments (@('devcenter', 'dev', 'dev-box', 'create') + (Get-DevBoxArgument -Context $Context) +
-            @('--pool', $Plan.devBox.pool, '--output', 'none', '--only-show-errors'))
+            @('--pool', $Plan.devBox.pool, '--no-wait', '--output', 'none', '--only-show-errors'))
         $created = $true
-        $box = Get-DevBoxState -Context $Context
-        if ($null -eq $box) {
-            throw "Dev Box '$($Context.DevBoxName)' was not found after it was created."
-        }
+        $box = Wait-DevBoxProvisioned -Context $Context -Box (Get-DevBoxState -Context $Context) -JustCreated
     }
-    $provisioning = [string] (Get-PropertyValue $box 'provisioningState')
-    if ($provisioning -notin @('Succeeded', 'ProvisionedWithWarning')) {
-        throw "Dev Box '$($Context.DevBoxName)' is not ready (provisioning state '$provisioning')."
+    else {
+        # A box adopted while it is still being created is waited for, and has just booted like a new one.
+        $waited = [string] (Get-PropertyValue $box 'provisioningState') -notin @('Succeeded', 'ProvisionedWithWarning')
+        $box = Wait-DevBoxProvisioned -Context $Context -Box $box
     }
     $power = [string] (Get-PropertyValue $box 'powerState')
     if ($power -cne 'Running') {
@@ -3483,11 +3546,11 @@ function Start-DevBoxIfNeeded {
             throw "Dev Box '$($Context.DevBoxName)' did not start (power state '$power')."
         }
     }
-    if ($created -or $started) {
+    if ($created -or $started -or $waited) {
         # After every boot the first customization group waits until a second one is queued.
         $Context.NudgeAfterCreate = $true
     }
-    [pscustomobject]@{ Created = $created; Started = $started }
+    [pscustomobject]@{ Created = $created; Started = $started; Minutes = [Math]::Round($watch.Elapsed.TotalMinutes, 1) }
 }
 
 function Assert-DevBoxGitHubToken {
@@ -4340,7 +4403,7 @@ function New-DevBoxPlan {
 
     $steps = [System.Collections.Generic.List[string]]::new()
     $steps.Add($(if ($devBox.createIfMissing) {
-                "Start Dev Box $($devBox.name) if it is not running; create it in pool $($devBox.pool) if it does not exist"
+                "Create Dev Box $($devBox.name) in pool $($devBox.pool) if it does not exist and wait up to $($script:DevBoxCreateMinutes) minutes for it to be provisioned; start it if it is not running"
             }
             else {
                 "Start Dev Box $($devBox.name) if it is not running"
@@ -4400,7 +4463,7 @@ function New-DevBoxPlan {
         $warnings.Add("System-only run: everything runs as SYSTEM, without a user session, Copilot CLI or GitHub token. Playwright uses its bundled Chromium from cdn.playwright.dev; Edge cannot start as SYSTEM.")
         $warnings.Add("If a customization group stays NotStarted, apply queues a trivial nudge group and then restarts the box (up to $($script:DevBoxMaxRestarts) times). A restart ends any session that is signed in to the box.")
         if ($devBox.createIfMissing) {
-            $warnings.Add("If Dev Box $($devBox.name) does not exist, apply creates it in pool $($devBox.pool), which is billed.")
+            $warnings.Add("If Dev Box $($devBox.name) does not exist, apply creates it in pool $($devBox.pool), which is billed. Apply never deletes it, also when creation or a later step fails.")
         }
         if ($windows) {
             $warnings.Add("The Windows step changes machine-wide language settings and restarts the box. Profiles that already exist on the box keep their own settings. That the first sign-in shows a $($windows.displayLanguage) UI is not verified yet.")
@@ -4460,10 +4523,38 @@ function Invoke-DevBoxPreflight {
     if ($null -eq $box -and (Get-PropertyValue $Config.devBox 'createIfMissing') -ne $true) {
         throw "Dev Box '$($Config.devBox.name)' does not exist in project '$($Config.devCenter.project)' for the signed-in user."
     }
+    $pool = $null
+    $poolImage = $null
+    if ($null -eq $box) {
+        # Read-only checks so that a plan for a new box fails early on a missing pool or a full quota.
+        $projectArguments = @('--endpoint', $context.Endpoint, '--project', $context.Project)
+        $poolText = Invoke-AzCommand -AllowNotFound -Arguments (@('devcenter', 'dev', 'pool', 'show') + $projectArguments +
+            @('--name', $Config.devBox.pool, '--output', 'json', '--only-show-errors'))
+        if ([string]::IsNullOrWhiteSpace($poolText)) {
+            throw "Dev Box pool '$($Config.devBox.pool)' was not found in project '$($Config.devCenter.project)'."
+        }
+        $pool = $poolText | ConvertFrom-Json -Depth 20
+        $image = Get-PropertyValue $pool 'imageReference'
+        if ($image) {
+            $poolImage = "$(Get-PropertyValue $image 'name') $(Get-PropertyValue $image 'version') ($(Get-PropertyValue $image 'operatingSystem') $(Get-PropertyValue $image 'osBuildNumber'))"
+        }
+        $project = Invoke-AzCommand -Arguments @('devcenter', 'dev', 'project', 'show', '--endpoint', $context.Endpoint, '--name', $context.Project,
+            '--output', 'json', '--only-show-errors') | ConvertFrom-Json -Depth 20
+        $limit = Get-PropertyValue $project 'maxDevBoxesPerUser'
+        if ($limit -and [int] $limit -gt 0) {
+            $boxes = @(Invoke-AzCommand -Arguments (@('devcenter', 'dev', 'dev-box', 'list') + $projectArguments + @('--user-id', 'me', '--output', 'json', '--only-show-errors')) |
+                ConvertFrom-Json -Depth 20 | ForEach-Object { $_ })
+            if ($boxes.Count -ge [int] $limit) {
+                throw "You already have $($boxes.Count) of $limit Dev Boxes in project '$($Config.devCenter.project)' ($(@($boxes | ForEach-Object name) -join ', ')), so '$($Config.devBox.name)' cannot be created. Delete a box first."
+            }
+        }
+    }
     [pscustomobject]@{
         exists            = $null -ne $box
         powerState        = if ($box) { [string] (Get-PropertyValue $box 'powerState') } else { $null }
         provisioningState = if ($box) { [string] (Get-PropertyValue $box 'provisioningState') } else { $null }
+        pool              = if ($pool) { [string] (Get-PropertyValue $pool 'name') } else { $null }
+        poolImage         = $poolImage
     }
 }
 
@@ -5202,7 +5293,7 @@ function Invoke-DevBoxRunPlan {
         checks            = @()
     }
     # What the host saw from SYSTEM task output, kept next to the evidence and checked with it.
-    $hostFacts = [ordered]@{ schemaVersion = 1; runId = $runId; mode = $Plan.mode; dotnetSdks = @(); windows = $null; visualStudio = $null; hotReload = $null }
+    $hostFacts = [ordered]@{ schemaVersion = 1; runId = $runId; mode = $Plan.mode; devBox = $null; dotnetSdks = @(); windows = $null; visualStudio = $null; hotReload = $null }
     $github = $null
     $launched = $false
     $completed = $false
@@ -5215,7 +5306,7 @@ function Invoke-DevBoxRunPlan {
             $github = Get-DevBoxGitHubToken
             Write-Information "Run $runId on Dev Box $($Plan.devBox.name); GitHub token from $($github.Source)."
         }
-        $null = Start-DevBoxIfNeeded -Context $context -Plan $Plan
+        $hostFacts.devBox = Start-DevBoxIfNeeded -Context $context -Plan $Plan
 
         if ($Plan.windows) {
             $hostFacts.windows = Invoke-DevBoxWindowsStep -Context $context -Plan $Plan -Contents $contents -RunId $runId

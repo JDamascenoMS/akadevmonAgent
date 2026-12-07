@@ -82,7 +82,7 @@ elseif ($boxState.exists) {
     Write-Output "Dev Box state: $($boxState.powerState), provisioning $($boxState.provisioningState)"
 }
 else {
-    Write-Output 'Dev Box state: does not exist yet'
+    Write-Output "Dev Box state: does not exist yet; apply creates it in pool $($boxState.pool) (image $($boxState.poolImage))"
 }
 foreach ($warning in $generatedPlan.warnings) {
     Write-Warning $warning

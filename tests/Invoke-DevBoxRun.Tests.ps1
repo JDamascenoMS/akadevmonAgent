@@ -943,6 +943,38 @@ Describe 'Dev Box state' {
         }
     }
 
+    It 'waits until a new box is provisioned' {
+        Mock -ModuleName AzureDevVm Wait-DevBoxInterval { }
+        $script:boxStates.Enqueue($null)
+        $script:boxStates.Enqueue($null)
+        $script:boxStates.Enqueue((New-TestBoxJson -Provisioning 'Creating' -Power 'Stopped'))
+        $script:boxStates.Enqueue((New-TestBoxJson))
+        $state = Invoke-TestStart -Create $true
+        $state.Created | Should -BeTrue
+        $state.Started | Should -BeFalse
+        Should -Invoke -ModuleName AzureDevVm Invoke-AzCommand -Times 1 -Exactly -ParameterFilter { $Arguments[3] -ceq 'create' -and $Arguments -contains '--no-wait' }
+        Should -Invoke -ModuleName AzureDevVm Wait-DevBoxInterval -Times 2 -Exactly
+    }
+
+    It 'gives up on a box that is still being created after the timeout, without deleting it' {
+        Mock -ModuleName AzureDevVm Wait-DevBoxInterval { }
+        foreach ($i in 1..4) { $script:boxStates.Enqueue((New-TestBoxJson -Provisioning 'Creating')) }
+        InModuleScope AzureDevVm { $script:DevBoxCreateMinutes = 2 }
+        try {
+            { Invoke-TestStart } | Should -Throw "*still 'Creating' after 2 minutes*apply the same plan again*"
+        }
+        finally {
+            InModuleScope AzureDevVm { $script:DevBoxCreateMinutes = 90 }
+        }
+        Should -Invoke -ModuleName AzureDevVm Wait-DevBoxInterval -Times 2 -Exactly
+        Should -Invoke -ModuleName AzureDevVm Invoke-AzCommand -Times 0 -Exactly -ParameterFilter { $Arguments[3] -cne 'show' }
+    }
+
+    It 'reports why a box failed to provision' {
+        $script:boxStates.Enqueue('{"name":"akadevmon-spike-01","provisioningState":"Failed","powerState":"Unknown","error":{"code":"QuotaExceeded","message":"No capacity."}}')
+        { Invoke-TestStart } | Should -Throw "*not ready (provisioning state 'Failed'): QuotaExceeded No capacity. Apply does not delete*"
+    }
+
     It 'treats a NotFound error as a missing box' {
         Mock -ModuleName AzureDevVm Invoke-AzCommand { throw '(ResourceNotFound) The Dev Box was not found.' } -ParameterFilter { $Arguments[3] -ceq 'show' }
         { Invoke-TestStart } | Should -Throw '*does not exist*'

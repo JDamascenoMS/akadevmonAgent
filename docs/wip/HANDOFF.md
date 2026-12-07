@@ -16,7 +16,7 @@ This folder lets you continue on another machine. The work came from a local Cop
   - `c2c4abb`: README and agent docs.
   - `8816ddb`: fix for the language checks, found in the first live run.
 
-  `origin/main` is at `bf86530` (up to the handoff update). `8816ddb` and this handoff update are on the local branch `v-jdamasceno-finish-system-only-devbox-wip` and are not pushed yet. The first live System-only run on spike-02 **passed** after the fix (see "Live System-only run").
+  `origin/main` is at `424541f` (through the run 2 handoff update), pushed as a fast-forward. The first live System-only run on spike-02 **passed** after the fix (see "Live System-only run"). Trial 1a (public VS as SYSTEM) is committed locally on `v-jdamasceno-finish-system-only-devbox-wip` and is not pushed.
 - **Docs in this folder:**
   - `plan-internal-vs-headed-playwright.md`: the main living plan (design, phases, decisions, spike-01 results).
   - `akadevmon-bundle.example.md`: the proposed declarative bundle (machine → Windows and localization → SDK → VS → tests). The appendix lists what PR #2 supports and what spike-02 proved.
@@ -255,13 +255,16 @@ These are the Dev Box product gaps found on spike-02 (evidence in `test-plan-bun
 - It failed with 1603: the installer tried a managed-identity token via IMDS (HTTP 400 on Cloud PC), then the internal package downloads failed.
 - It left the instance `isComplete=False` and not launchable.
 - Repair: `modify --remove <comp> --removeProductLang <lang> --quiet`.
+- A fresh **public** install as SYSTEM into a new path works. Trial 1a (2026-12-07): exit 0 in 231 s; the new instance builds code; IntPreview was untouched. See `test-plan-bundle-gaps.md`, "Trial 1a".
 
 ## Live resources
 
 - **`akadevmon-spike-02`** (Dev Center project `VSVendors`; endpoint in `.agency/devbox.system.example.json`). It is **Running**, and nobody has ever signed in to it.
-  - Installed: Windows 11 Ent 25H2; VS IntPreview 18.15.12505.45 (complete, launchable); .NET SDK 11.0.100 and pinned 10.0.404; the ja-JP language pack.
+  - Installed: Windows 11 Ent 25H2; VS IntPreview 18.15.12505.45 (complete, launchable); public VS Enterprise 18.12.1 at `C:\Program Files\Microsoft Visual Studio\18\Enterprise` (ManagedDesktop, en-US and ja-JP; from trial 1a); .NET SDK 11.0.100 and pinned 10.0.404; the ja-JP language pack.
   - Localization is **ja-JP** (system locale, display language, formats, Tokyo Standard Time) for the machine, the welcome screen and new users. Live run 2 set it, and nobody has signed in since. The next sign-in is the first one, which checks whether the UI is Japanese.
-  - Leftovers: `C:\ProgramData\akadevmon\probe\locmachine-orig.json` and the run 2 files under `C:\ProgramData\akadevmon`.
+  - Leftovers:
+    - `C:\ProgramData\akadevmon\probe\locmachine-orig.json` and the run 2 files under `C:\ProgramData\akadevmon`.
+    - From trial 1a: `probe\pubvs\` (bootstrapper, `log.txt`, `dd-logs.zip`), `probe\pubvs-use\`, and the SYSTEM scheduled task `akadevmon-probe-pubvs` (no trigger).
   - **Billing:** the pool has `stopOnNoConnect` disabled, so the box runs until the scheduled stop (2026-12-08 06:00Z). Hibernate it when you're done: `az devcenter dev dev-box hibernate`.
   - The quota is full (4 boxes). **Never delete a box without asking.**
 - `akadevmon-spike-01` was deleted.
@@ -277,18 +280,22 @@ These are the Dev Box product gaps found on spike-02 (evidence in `test-plan-bun
 - **Commands:** the Dev Center task command limit is about 7,500 characters; the spike harness gzip+base64-encodes scripts to fit. A `dev-box restart` takes 3–4 min.
 - **SYSTEM's temp** on 24H2+ is `C:\Windows\SystemTemp`; VS installer logs written as SYSTEM go there.
 - **`Get-InstalledLanguage` as SYSTEM** (Windows PowerShell 5.1) writes its whole list as one object. Unroll it (`| ForEach-Object { $_ }`) before reading `LanguageId`. After the restart, `Get-SystemPreferredUILanguage` reports `ja`, not `ja-JP`.
+- **`vswhere -format json | ConvertFrom-Json`** has the same problem under 5.1: the instances arrive as one merged object. Unroll the array the same way.
+- **Public VS 18** is `aka.ms/vs/18/stable` (`VisualStudio.18.Release`); `aka.ms/vs/18/release` doesn't exist. The bootstrapper's SHA-256 is the last segment of its download URL.
+- **A registered internal channel** (the image's IntPreview) makes any installer run try IMDS, then vsdrop, then log "UI is required" during its update check. For a public install this is non-fatal noise.
 - **`customization-task show-logs`** can return 204 No Content for a while after a group completes; retry it.
 - **Azure VM lead:** the VS installer tries a managed identity first. A VM managed identity with read access to the drop might allow an unattended internal install (Wave 3).
 
 ## Next steps
 
-1. ~~Finish the work in progress above, then fix and add the Pester tests (mocked az; no live calls).~~ Done; see "Code state". ~~Prove it with a live System-only run.~~ Run 2 passed; see "Live System-only run". `8816ddb` still needs a push.
-2. **Needs one connect to spike-02.**
+1. ~~Finish the work in progress above, then fix and add the Pester tests (mocked az; no live calls).~~ Done; see "Code state". ~~Prove it with a live System-only run.~~ Run 2 passed; see "Live System-only run". Pushed (`origin/main` `424541f`).
+2. **VS without a sign-in.** ~~Trial 1a: public VS as SYSTEM~~ passed (see the Guard above). Internal VS (int.main) from an offline layout in Blob Storage (option A) waits for your decision on storage.
+3. **Needs one connect to spike-02.**
    - First check that the first sign-in shows a Japanese UI.
    - Open the VS Installer and sign in there, then disconnect without signing out.
    - Then run the user-session tests: 0.1 resume and product run, 1.1 int.main install, 0.4 user part, 0.6 UI capture, 1.3.
-3. Write the bundle parser and schema (`akadevmon-bundle.example.md`).
-4. Remaining waves:
+4. Write the bundle parser and schema (`akadevmon-bundle.example.md`).
+5. Remaining waves:
    - 0.5 needs an Azure DevOps repo.
    - Wave 2 needs a free box slot.
    - Wave 3 is the Azure VM path, including the managed-identity VS install test.
@@ -297,8 +304,8 @@ These are the Dev Box product gaps found on spike-02 (evidence in `test-plan-bun
 
 Run these from a host signed in to az. The scripts default to spike-02, `VSVendors` and the endpoint above.
 
-- `Invoke-DcProbe.ps1 -Name <n> -ScriptPath <file> [-Replace @{...}] [-TimeoutSec N]` runs one script as a System customization task and returns `{Group, Status, Lines}`. Print lines as `L00001: ...` to keep their order.
+- `Invoke-DcProbe.ps1 -Name <n> -ScriptPath <file> [-Replace @{...}] [-TimeoutSec N] [-MaxNudges N] [-Az <az.cmd>]` runs one script as a System customization task and returns `{Group, Status, Nudges, Lines}`. Print lines as `L00001: ...` to keep their order. It finds az on PATH, at user scope or at the MSI path. A group `NotStarted` for 3 min gets a nudge group (up to 2).
 - `New-DetachedProbe.ps1` wraps a long script in a detached SYSTEM scheduled task (for work longer than a task allows). Poll it with `w0-jobstatus.ps1` (`__NAMES__`, `__TAIL__`).
 - `Invoke-UserProbe.ps1` runs a script in the signed-in user's session through an interactive scheduled task. It needs a connected or disconnected user session.
-- `w0-*.ps1` are the individual probes: inventory, SDK, language, localization, the VS modify and its revert, Playwright as SYSTEM, and auto-logon diagnostics.
+- `w0-*.ps1` are the individual probes: inventory, SDK, language, localization, the VS modify and its revert, Playwright as SYSTEM, and auto-logon diagnostics. The `w0-pubvs*` files are trial 1a: `.inner` is the detached install, `-status` takes the vswhere and log snapshot, and `-use` runs the build check.
 - `smoke-sys/` is the smoke project with the channel and headless switches and the feed-proxy `nuget.config`.

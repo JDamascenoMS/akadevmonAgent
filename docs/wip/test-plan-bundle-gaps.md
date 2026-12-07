@@ -77,6 +77,41 @@
 | Machine-level ja-JP before the first sign-in (part of 0.4 and 2.2) | **Pass (System view).** Applied as SYSTEM: system locale, preferred UI language, time zone Tokyo, `Copy-UserInternationalSettingsToSystem`, Default user hive (LocaleName, PreferredUILanguages, Geo 122, keyboard 0411). After restart: `Get-WinSystemLocale`=ja-JP, system culture ja-JP, preferred UI ja, `.DEFAULT` and Default user ja-JP, no reboot pending. **Not yet proven:** that the first sign-in lands in a Japanese UI (needs a connect). Originals saved in `C:\ProgramData\akadevmon\probe\locmachine-orig.json` for revert. **Reverted** at your request (revert mode plus restart): after reboot, everything is back to en-US, UTC, Geo 244, keyboard 0409. `PreferredUILanguages` now reads en-US instead of empty, which behaves the same. The ja-JP language pack stays installed. Note: SYSTEM's UI-language change only lands at the next boot (pending value). | `locapply-174312`, `locverify-175118`, `locrevert-*`, `locverify2-*` |
 | `NotStarted` after the localization restart | **Quirk, not locale breakage.** After the first restart, the verify group plus a nudge stayed `NotStarted` for 20+ min. A **second** restart released both within 90 s. **Product gap:** `Invoke-DevBoxTaskGroup` needs nudge → restart → nudge escalation for `NotStarted`. | groups `locverify-175118`, `nudge3-175234` |
 
+### Trial 1a: public VS as SYSTEM on `akadevmon-spike-02` (2026-12-07)
+
+**Result: Pass.** Public Visual Studio 18 installed as SYSTEM, from a customization task, with nobody signed in. It exited 0 in 231 s. The new instance is complete and launchable, and it builds and runs code. The image's IntPreview instance is unchanged.
+
+| Item | Result | Evidence |
+|---|---|---|
+| Channel | Public VS 18 is `aka.ms/vs/18/stable` (`VisualStudio.18.Release`). `aka.ms/vs/18/release` doesn't exist. | host |
+| Bootstrapper | `vs_Enterprise.exe` 18.12.12412.261 (manifest `18.12.1+12412.261`), 5,997,192 bytes, SHA-256 `02dd8c91d30c1802167c2b2261a168c32f2cf6b3fc349ad94de6790b5657e5b9`, which is also the last segment of its download URL. Authenticode Valid on the host and again on the box: signer `CN=Microsoft Corporation`, issuer `Microsoft Code Signing PCA 2024`. | host, `log.txt` |
+| Staging | Not through the task command (6 MB is far over the ~7,500-character limit). As in the SDK step, the host pins the URL and hash. The box downloads the file (under 1 s) and checks the hash and signature again. | `log.txt` |
+| Before | One instance: IntPreview 18.15.12505.45, complete, launchable, 9 workloads, en-US. Installer 4.15.4.51882. 885.9 GB free. No user session. | `akadevmon-pubvs-before-215024` |
+| Install | A detached SYSTEM scheduled task, `akadevmon-probe-pubvs`. Its customization group took 56 s and needed no nudge. Arguments: `--installPath "C:\Program Files\Microsoft Visual Studio\18\Enterprise" --add Microsoft.VisualStudio.Workload.ManagedDesktop --addProductLang en-US --addProductLang ja-JP --quiet --wait --norestart`, with `VS_INSTALLER_AUTH` unset. **Exit 0 in 231 s** (00:52:39 to 00:56:30Z). The whole task, including the log scan and vswhere, took 4 min 42 s. | `akadevmon-pubvs-start-215211`, `log.txt` |
+| Auth attempts | **Non-fatal, and only for the image's internal channel.** The update check for the registered `VisualStudio.18.IntPreview` channel did three things: tried a managed-identity token through IMDS (`[Managed Identity] Authentication unavailable`), fell back to the vsdrop client ID, then logged `UI is required to authenticate` and `Failed checking for product updates` (`aka.ms/vs/18/intpreview/channel`). Every IMDS, vsdrop and auth-failure hit (84, 6 and 4 lines) is in `dd_installer_*` or `dd_BackgroundDownload_*` (`_result_UpdateCheckOnlyFailure`). The setup, elevated and 480+ package logs have none. `Unable to download the channel manifest` never appeared. No retry with `VS_INSTALLER_AUTH=disable` was needed. | `dd-logs.zip` (1.8 MB) in the probe folder on the box |
+| Other installer activity | The only `setup.exe` runs were for the new install: the install itself (`/finalizeInstall install`, operation `Install`), its elevated helper, and its finalize step at 00:56:26Z. Nothing modified or updated IntPreview, and the installer stayed at 4.15.4.51882. The elevated helper ran with `--locale ja-JP`, following the machine's ja-JP locale. | `akadevmon-pubvs-after-220119` |
+| After | Two instances. **New:** `…\18\Enterprise`, `VisualStudio.18.Release` 18.12.12412.261 (18.12.1). It is complete and launchable, needs no reboot, has the ManagedDesktop and CoreEditor workloads, and has en-US and ja-JP. **IntPreview:** 18.15.12505.45, complete, launchable, the same 9 workloads, en-US. It is unchanged. Disk: 880.1 GB free (about 5.8 GB used). | `akadevmon-pubvs-after-220119` |
+| Usable | **Pass.** As SYSTEM, the new instance's MSBuild 18.12.3.55912 and its own Roslyn `csc.exe` built a .NET Framework 4.8.1 console app in 1 s. The app ran and printed `AKADEVMON_PUBVS_OK`. | `akadevmon-pubvs-use-220336` |
+| Harness | `Invoke-DcProbe.ps1` now finds az at user scope and nudges groups that are `NotStarted` for 3 min. No nudge was needed in this trial. Under Windows PowerShell 5.1, `ConvertFrom-Json` emits vswhere's array as one object, so the first result line was a false `FAIL`. The scripts now unroll the array. | |
+
+**Verdict:** public VS installs unattended on Dev Box as SYSTEM, as a new side-by-side instance, with no sign-in. The HANDOFF guard still holds for internal channels: anything that needs internal packages (A3) needs auth that Dev Box lacks. For the product:
+- Pin the bootstrapper on the host (URL, SHA-256, Microsoft signature), then download it and verify it again on the box.
+- Install into a new path, and refuse a path that's in use. Never `modify` or update an image's internal instance.
+- Run the install detached (a scheduled task) and poll it. One workload took 231 s; larger workload sets may not fit in one task.
+- Expect auth noise from registered internal channels, and don't treat it as a failure. Judge success by the exit code (0 or 3010) and vswhere (`isComplete`, `isLaunchable`, the required workloads).
+
+To rerun it, use a host signed in to az, in a folder outside the repo (probe logs aren't ignored), with copies of the `spike/` scripts:
+
+```powershell
+$vs = 'C:\Program Files\Microsoft Visual Studio\18\Enterprise'
+.\New-DetachedProbe.ps1 -Name pubvs -InnerPath .\w0-pubvs.inner.ps1 -OutPath .\gen-pubvs.ps1 -Replace @{
+  '__URL__' = '<pinned bootstrapper URL>'; '__SHA256__' = '<sha256>'; '__PATH__' = $vs
+  '__WORKLOAD__' = 'Microsoft.VisualStudio.Workload.ManagedDesktop'; '__LANGS__' = 'en-US,ja-JP'; '__AUTH__' = '' }
+.\Invoke-DcProbe.ps1 -Name pubvs-start -ScriptPath .\gen-pubvs.ps1
+.\Invoke-DcProbe.ps1 -Name pubvs-after -ScriptPath .\w0-pubvs-status.ps1      # repeat until log.txt ends with DONE
+.\Invoke-DcProbe.ps1 -Name pubvs-use -ScriptPath .\w0-pubvs-use.ps1 -Replace @{ '__PATH__' = $vs }
+```
+
 The text below still describes the original plan on `akadevmon-spike-01`.
 
 ### 0.1 Resume from hibernation, then a full product run

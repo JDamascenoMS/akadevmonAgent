@@ -6,12 +6,19 @@ param(
   [string]$DevBox = 'akadevmon-spike-02',
   [string]$Project = 'VSVendors',
   [string]$Endpoint = 'https://72f988bf-86f1-41af-91ab-2d7cd011db47-devcenter-tfotz75rskxty-dc.westus3.devcenter.azure.com/',
-  [int]$TimeoutSec = 1800
+  [int]$TimeoutSec = 1800,
+  [int]$MaxNudges = 2,
+  [string]$Az
 )
 # Runs one box script as a System customization task and returns its output lines (sorted by L00000: prefix when present).
+# A group still NotStarted after 3 minutes is nudged like the product does: a trivial extra group is queued (up to -MaxNudges).
 $ErrorActionPreference = 'Stop'
 $here = $PSScriptRoot
-$az = 'C:\Program Files\Microsoft SDKs\Azure\CLI2\wbin\az.cmd'
+$az = if ($Az) { $Az } else {
+  @((Get-Command az.cmd -ErrorAction SilentlyContinue).Source, "$env:LOCALAPPDATA\Programs\AzureCLI\bin\az.cmd", 'C:\Program Files\Microsoft SDKs\Azure\CLI2\wbin\az.cmd') |
+    Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+}
+if (-not $az) { throw 'az.cmd not found; pass -Az.' }
 $dc = @('--endpoint', $Endpoint, '--project', $Project, '--dev-box-name', $DevBox, '--user-id', 'me')
 
 $script = Get-Content $ScriptPath -Raw
@@ -35,9 +42,24 @@ finally { Pop-Location; Remove-Item $tasksFile -Force -ErrorAction SilentlyConti
 if ($LASTEXITCODE) { throw "customization-group create $group failed" }
 
 $deadline = (Get-Date).AddSeconds($TimeoutSec)
+$nudges = @(); $stuck = 0
 do {
   Start-Sleep 15
   $g = & $az devcenter dev customization-group show @dc --name $group -o json --only-show-errors 2>$null | ConvertFrom-Json
+  if ($g.status -like 'WaitingFor*') { throw "customization group $group is $($g.status)" }
+  if ($g.status -ne 'NotStarted') { $stuck = 0; continue }
+  $stuck += 15
+  if ($stuck -ge 180 -and $nudges.Count -lt $MaxNudges) {
+    $nudge = "$group-n$($nudges.Count + 1)"
+    $nudgeFile = Join-Path $here "tasks-$nudge.json"
+    ConvertTo-Json -InputObject @(@{ name = '~/powershell'; displayName = 'nudge'; runAs = 'System'; parameters = @{ command = "Write-Output 'AKADEVMON_NUDGE'" } }) -Depth 5 | Set-Content -Encoding utf8 $nudgeFile
+    Push-Location $here
+    try { $null = & $az devcenter dev customization-group create @dc --name $nudge --tasks "@tasks-$nudge.json" -o none --only-show-errors 2>&1 }
+    finally { Pop-Location; Remove-Item $nudgeFile -Force -ErrorAction SilentlyContinue }
+    $nudges += "$((Get-Date).ToUniversalTime().ToString('HH:mm:ss'))Z $nudge"
+    Write-Host "NotStarted after $stuck s; queued $nudge"
+    $stuck = 0
+  }
 } while ($g.status -notin 'Succeeded', 'Failed', 'ValidationFailed' -and (Get-Date) -lt $deadline)
 
 $lines = @()
@@ -53,4 +75,4 @@ for ($try = 1; $try -le 18; $try++) {
 }
 if ($lines -match '^L\d{5}:') { $lines = @($lines | Where-Object { $_ -match '^L\d{5}:' } | Sort-Object) }
 $lines | Set-Content -Encoding utf8 (Join-Path $here "$group.log")
-[pscustomobject]@{ Group = $group; Status = $g.status; Lines = $lines }
+[pscustomobject]@{ Group = $group; Status = $g.status; Nudges = $nudges; Lines = $lines }

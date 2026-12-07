@@ -262,7 +262,7 @@ Copy [`.agency/devbox.example.json`](.agency/devbox.example.json) (a user-sessio
   - `project` is the project name.
 - **`devBox`:**
   - `name` is your box.
-  - With `createIfMissing` and `pool`, apply creates a missing box in that pool, which is billed. A new box has no user session yet, so a user-session run then stops and asks you to connect once.
+  - With `createIfMissing` and `pool`, apply creates a missing box in that pool, which is billed, and waits up to 90 minutes for it to be provisioned. Apply never deletes a box. When the box is missing, the plan checks read-only that the pool exists and that you have a free Dev Box slot in the project. A new box has no user session yet, so a user-session run then stops and asks you to connect once; a System-only run continues.
 - **`copilotCli`:** required for user-session runs and refused for System-only runs.
   - It pins the Copilot CLI release by version and by the SHA-256 of `copilot-win32-x64.zip` from the `github/copilot-cli` release.
   - The box refuses any other download.
@@ -339,17 +339,17 @@ The evidence is extracted into `devbox-evidence\<run-id>\evidence`; change the l
 How long a run takes:
 
 - A user-session run takes at least several minutes, plus Visual Studio installation time, and uses AI credits.
-- A System-only run uses no AI credits. In the spike, a language pack took about 15 minutes to install, a restart took 3-4 minutes, and a new public Visual Studio 18 Enterprise instance with one workload took about 4 minutes.
+- A System-only run uses no AI credits. In the live runs, creating a box took 38 minutes, a language pack took about 16 minutes to install, a restart took 3-4 minutes, and a new public Visual Studio 18 Enterprise instance with one workload took about 4-5 minutes. A run that creates the box took 96 minutes in all.
 
 ### Run a bundle yourself
 
-A bundle is a Markdown file whose fenced blocks tagged `json akadevmon` describe one System-only run: the machine, Windows, SDKs, Visual Studio, the tests and the run settings. [`.agency/bundles/spike-02-ja-vs18.md`](.agency/bundles/spike-02-ja-vs18.md) is the runnable example: Japanese Windows (Tokyo time), .NET SDK 10.0.404, public Visual Studio 18 Enterprise with the ManagedDesktop workload in English and Japanese, the bundled-Chromium smoke test and a `dotnet watch` hot reload test on `akadevmon-spike-02`. It reads the tenant and Dev Center from [`.agency/devbox.vsvendors.profile.json`](.agency/devbox.vsvendors.profile.json).
+A bundle is a Markdown file whose fenced blocks tagged `json akadevmon` describe one System-only run: the machine, Windows, SDKs, Visual Studio, the tests and the run settings. [`.agency/bundles/spike-03-ja-vs18.md`](.agency/bundles/spike-03-ja-vs18.md) is the runnable example: it creates the Dev Box `akadevmon-spike-03` in the `VSVendors` pool if it does not exist, then sets up Japanese Windows (Tokyo time), .NET SDK 10.0.404 and public Visual Studio 18 Enterprise with the ManagedDesktop workload in English and Japanese, and runs the bundled-Chromium smoke test and a `dotnet watch` hot reload test. It reads the tenant and Dev Center from [`.agency/devbox.vsvendors.profile.json`](.agency/devbox.vsvendors.profile.json).
 
 `-Bundle` compiles the bundle into a System-only configuration and validates it against the same schema and mode rules as `-ConfigPath`. Give exactly one of the two. Only blocks tagged exactly `json akadevmon` are read; their top-level keys are merged, a key defined twice is an error, and each `test` block adds one test in file order. The first test must be the `playwright-smoke` test.
 
 Anything the product cannot run yet fails the plan with "not supported yet" instead of being ignored:
 
-- creating or resetting a box (`createIfMissing`, `pool`, `reset`) and Azure VMs;
+- resetting a box (`reset`) and Azure VMs;
 - internal Visual Studio channels (`int.main`, `IntPreview`), a pinned Visual Studio `version` other than `latest`, `includeRecommended`;
 - Edge, `dotnet-test` and `agent` tests, and test sources from repositories;
 - `windowsSdk`, SDK `quality`, `inputMethods`;
@@ -367,18 +367,18 @@ You need:
 
   winget installs Azure CLI under `%LOCALAPPDATA%\Programs\AzureCLI\bin` for a user-scope install. If `az` is not found in a new window, add that folder to `PATH`, for example `$env:PATH = "$env:LOCALAPPDATA\Programs\AzureCLI\bin;$env:PATH"`.
 - A sign-in to the tenant: `az login --tenant 72f988bf-86f1-41af-91ab-2d7cd011db47`.
-- The Dev Box User role in the `VSVendors` project and the box named in the bundle. Nobody needs to be signed in to the box.
+- The Dev Box User role in the `VSVendors` project. For a box the bundle creates, you also need a free Dev Box slot in the project (the plan says when you have none). Nobody needs to be signed in to the box, and nobody should sign in before the run ends.
 
-From the repository root, plan first. Planning reads the box's state, downloads today's public Visual Studio bootstrapper to check its SHA-256 and Microsoft signature, and changes nothing:
+From the repository root, plan first. Planning reads the box's state (and, for a missing box, the pool and your free slots), downloads today's public Visual Studio bootstrapper to check its SHA-256 and Microsoft signature, and changes nothing:
 
 ```powershell
-pwsh -NoProfile -File .\scripts\Invoke-DevBoxRun.ps1 -Bundle .\.agency\bundles\spike-02-ja-vs18.md -Plan
+pwsh -NoProfile -File .\scripts\Invoke-DevBoxRun.ps1 -Bundle .\.agency\bundles\spike-03-ja-vs18.md -Plan
 ```
 
 Review the steps and warnings, then apply with the printed plan hash:
 
 ```powershell
-pwsh -NoProfile -File .\scripts\Invoke-DevBoxRun.ps1 -Bundle .\.agency\bundles\spike-02-ja-vs18.md -Apply -ExpectedPlanHash <plan-hash>
+pwsh -NoProfile -File .\scripts\Invoke-DevBoxRun.ps1 -Bundle .\.agency\bundles\spike-03-ja-vs18.md -Apply -ExpectedPlanHash <plan-hash>
 ```
 
 Add `-EvidenceDirectory <folder>` to choose where the evidence goes. The exit code is 0 for `Passed` and 1 for `Failed`; an infrastructure failure prints an error that says whether the run was stopped. A plan with public Visual Studio cannot be made with `-Offline`.
@@ -390,7 +390,7 @@ Before you run it, know that:
 - **The Windows step always restarts the box**, also when the settings already match. That ends any session signed in to the box.
 - **An escalation restart can interrupt the Visual Studio install.** The install is started again once. If the interrupted install left an incomplete instance at the path, the second start fails with "Modifying or repairing an instance is not supported yet."
 - **Hot reload is `dotnet watch` hot reload as SYSTEM.** Visual Studio IDE hot reload needs devenv in a signed-in session and is not tested.
-- **The box must already exist.** The run starts it if it is stopped, and leaves it running.
+- **A missing box is created, and never deleted.** With `createIfMissing: true` and a `pool`, Apply creates the box, which is billed from then on, and waits up to 90 minutes for it to be provisioned. If creation fails or times out, or a later step fails, the box is left as it is: apply the same plan again to continue on it, or delete it yourself. A box that already exists is used as it is and started if it is stopped; resetting it is not supported yet. The plan hash does not depend on whether the box exists, so the same approved plan works for the first run and for a rerun.
 - **The first sign-in is not verified.** That the first user to sign in sees the configured display language is still unproven.
 
 ### What happens on the box
@@ -541,21 +541,28 @@ These are still open:
   - Public Visual Studio 18.12.1 Enterprise with the ManagedDesktop workload, in English and Japanese, installed as a new instance with exit code 0 in 231 seconds, complete and launchable. The installer's update check for the image's IntPreview channel tried IMDS and vsdrop and failed without effect; the new install needed no sign-in, and the IntPreview instance was unchanged.
   - `dotnet watch` hot reload with .NET SDK 10.0.404: the app answered `HR_V2` about 1 second after the edit from the same process, and its process tree and port were cleaned up.
 
-- **The runnable bundle.** On 2026-12-07, `.agency/bundles/spike-02-ja-vs18.md` ran on the same box with `-Bundle`, Plan then Apply, and passed all 16 checks in 16 minutes:
+- **The runnable bundle.** On 2026-12-07, the bundle (then `.agency/bundles/spike-02-ja-vs18.md`) ran on the same box with `-Bundle`, Plan then Apply, and passed all 16 checks in 16 minutes:
   - The language step, the localization with its restart, and the read-back took 9 minutes, including two nudges after the restart.
   - .NET SDK 10.0.404 and the public Visual Studio instance from the spike were already there. The run reported both `present`, kept the instance as it was, and found the IntPreview instance unchanged.
   - The smoke test took about 1 minute.
   - The hot reload test was ready in 14.5 seconds. The app answered `HR_V2` 2.1 seconds after the edit from the same process, and nothing was left running.
 
+- **Creating the box.** Later on 2026-12-07, `akadevmon-spike-02` was deleted and `.agency/bundles/spike-03-ja-vs18.md` ran Plan then Apply with nobody signed in. Apply created `akadevmon-spike-03` in the `VSVendors` pool and passed all 16 checks in 96 minutes, on the first try:
+  - Creating the box took 38 minutes.
+  - The ja-JP language pack installed from scratch through the run in 16 minutes, after two nudges.
+  - The localization group stayed `NotStarted` after a nudge, so after 8 minutes the run restarted the box (3.7 minutes) and nudged again; the group then ran. With the planned restart and the read-back, which needed two more nudges, the localization took 21 minutes.
+  - .NET SDK 10.0.404 installed in about 1.5 minutes.
+  - Public Visual Studio 18.12.1 Enterprise installed through the run's own SYSTEM task in 304 seconds (exit 0), complete and launchable with ManagedDesktop, en-US and ja-JP; its installer logs were collected. The installer's update check for the image's IntPreview channel tried IMDS and vsdrop, without effect, and the IntPreview instance was unchanged.
+  - The smoke test took 2 minutes and hot reload 1 minute; both passed as before.
+
   Still unproven:
   - That the first sign-in shows the configured display language.
-  - A language pack install from scratch within a run, and what happens when the box restarts during it.
-  - A new Visual Studio install through the run's own task: the bundle run found the spike's instance and kept it.
-  - The escalation restart, and what happens when it interrupts a Visual Studio install.
-  - The nudge and restart thresholds, which come from five boots.
+  - What happens when the box restarts during a language pack or Visual Studio install.
+  - The nudge and restart thresholds, which come from eight boots, one of them an escalation restart.
   - The customization task time limit.
+  - Resetting a box, and creating one when the pool or image is unhealthy.
   - Updating, modifying or repairing a public Visual Studio instance, and installing internal Visual Studio builds, as SYSTEM.
-  - Mocked Pester tests for the bundle reader, the Visual Studio step, the hot reload step and their checks. They were written but not run, and are kept in [`docs/wip/bundle-tests-unrun.patch`](docs/wip/bundle-tests-unrun.patch).
+  - Mocked Pester tests for the bundle reader, the Visual Studio step, the hot reload step and their checks. They were written but not run, and are kept in [`docs/wip/bundle-tests-unrun.patch`](docs/wip/bundle-tests-unrun.patch). The box creation wait has run tests.
 
 ## Run through Agency
 

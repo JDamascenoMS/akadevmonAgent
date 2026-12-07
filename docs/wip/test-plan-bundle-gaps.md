@@ -147,7 +147,7 @@ To rerun it from the same kind of host folder:
 
 ### Runnable bundle run on `akadevmon-spike-02` (2026-12-07)
 
-**Result: Pass**, all 16 checks in 962 s. The run used `.agency/bundles/spike-02-ja-vs18.md` through `scripts/Invoke-DevBoxRun.ps1 -Bundle`: Plan (6–9 s), then Apply with the plan hash, with nobody signed in. It is the user's runnable path for the items proven above.
+**Result: Pass**, all 16 checks in 962 s. The run used `.agency/bundles/spike-02-ja-vs18.md` (since renamed `spike-03-ja-vs18.md`) through `scripts/Invoke-DevBoxRun.ps1 -Bundle`: Plan (6–9 s), then Apply with the plan hash, with nobody signed in. It is the user's runnable path for the items proven above.
 
 | Item | Result |
 |---|---|
@@ -158,7 +158,26 @@ To rerun it from the same kind of host folder:
 | Hot reload | Ready 14.5 s; `HR_V1` → `HR_V2` 2.1 s after the edit in the same process (PID 10768), `C# and Razor changes applied in 2050ms`; 4 processes ended, port 5199 free (68 s). |
 | Evidence | 16/16 checks: facts, smoke, visual-studio, -components, -install, -languages, -others, dotnet-sdk, windows-locale, hot-reload, hot-reload-cleanup, the 4 Playwright checks, secret-scan. |
 | Bug | The first Apply failed at staging: the VS step had written `vs-install.json` into `verify\<run>`, which the staging script treats as a started run. Fixed by keeping VS results in `vs\runs\<run>` until Complete copies them; the second Apply passed. |
-| Not exercised | A new VS install through the run's own task, because the instance was already there. |
+| Not exercised | A new VS install through the run's own task, because the instance was already there. (Done since; see the next section.) |
+
+### Create bundle run: new box `akadevmon-spike-03` (2026-12-07)
+
+**Result: Pass**, all 16 checks in 96 min, first try, with nobody signed in. `akadevmon-spike-02` was deleted first (275 s) to free the quota slot. Then `.agency/bundles/spike-03-ja-vs18.md` (`createIfMissing: true`, pool `VSVendors`) ran Plan (14 s), then Apply with the plan hash. This answers 2.1's questions "Does `createIfMissing` work live?" and "How long does a box take to create?", except the first sign-in.
+
+| Item | Time since Apply | Took | Result |
+|---|---|---|---|
+| Create | 38.6 min | 38.4 min | `create --no-wait`; `Creating` for 1 min, then `Provisioning`, then `Succeeded` |
+| Language pack | 59 min | 20.5 min | The first group after the boot needed nudges n1 and n2. `Install-Language ja-JP` ran from scratch in 16 min (10 status checks) |
+| Localization | 80 min | 21 min | The group stayed `NotStarted` after n1; at 8 min the run restarted the box (**first live escalation restart**, 3.7 min), queued n2, and the group ran. Then the planned restart; the read-back needed n1 and n2. ja-JP, Tokyo, for SYSTEM, the welcome screen and new users |
+| .NET SDK | 82.5 min | 2.5 min (with prepare) | 10.0.404 `installed` |
+| Visual Studio | 89 min | 6.3 min | **New install through the run's task:** `started`, `running`, `done`; exit 0 in 304 s. 18.12.12412.261 complete, launchable, ManagedDesktop, en-US and ja-JP. Log matches: IMDS 30, vsdrop 3, auth failures 2 (the IntPreview update check; no effect), channel manifest 0. 4 `dd_*` logs copied to `system\vs-logs`. IntPreview 18.15.12505.45 unchanged |
+| Smoke | 92 min | 3 min (with staging) | Build, Chromium install and smoke exit 0; headed; png, webm, trace |
+| Hot reload | 93 min | 1 min | Ready 13.7 s; `HR_V2` 1 s after the edit in the same process (PID 11892), `changes applied in 883ms`; 4 processes ended, port 5199 free |
+| Evidence | 96 min | 3 min | 16/16 checks, secret scan clean |
+
+- **Re-plan after the create:** the plan hash was unchanged (`36250d78…`) and the plan reported the box `Running`, so the same approved apply command would adopt the box on a rerun.
+- **Bugs:** none found.
+- **Still unproven:** a restart during the language pack or VS install; reset; a create in an unhealthy pool; that the first sign-in shows Japanese.
 
 The text below still describes the original plan on `akadevmon-spike-01`.
 

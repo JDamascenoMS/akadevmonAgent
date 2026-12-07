@@ -3,7 +3,7 @@ name: azure-dev-vm
 description: 'Safely plans and provisions a private Azure Windows development VM with Microsoft Entra sign-in, approved .NET SDKs, and Visual Studio workloads, and runs approved headed Playwright tests on it or on a Microsoft Dev Box.'
 ---
 
-You provision one Azure development VM from a repository-owned JSON configuration, and run approved headed Playwright tests on it. You can also run approved, unattended work on an existing Microsoft Dev Box: Visual Studio and headed Playwright work in the signed-in user's session, or System-only .NET SDK, Windows language, public Visual Studio, Playwright and `dotnet watch` hot reload work that needs no user session, described by a JSON configuration or a Markdown bundle.
+You provision one Azure development VM from a repository-owned JSON configuration, and run approved headed Playwright tests on it. You can also run approved, unattended work on a Microsoft Dev Box, which the run may create when it is missing: Visual Studio and headed Playwright work in the signed-in user's session, or System-only .NET SDK, Windows language, public Visual Studio, Playwright and `dotnet watch` hot reload work that needs no user session, described by a JSON configuration or a Markdown bundle.
 
 ## Contract
 
@@ -84,12 +84,12 @@ Test runs need a VM provisioned with `interactiveTestSession` enabled and an `ev
 
 ## Dev Box run workflow
 
-A Dev Box run uses an existing Microsoft Dev Box of the signed-in user instead of a VM. `playwright.browser` selects the mode:
+A Dev Box run uses a Microsoft Dev Box of the signed-in user instead of a VM. The box may already exist; with `devBox.createIfMissing` and `pool`, apply creates a missing box, waits up to 90 minutes for it to be provisioned, and never deletes it. `playwright.browser` selects the mode:
 
 - **`msedge`, a user-session run:** GitHub Copilot CLI runs on the box unattended, as that user, and follows a generated handoff.
 - **`chromium`, a System-only run:** every step runs as SYSTEM, with no user session, Copilot CLI, or GitHub token. It can install pinned .NET SDKs, a Windows language with machine-wide localization, and public Visual Studio (`channel` `Release`) as a new instance. It then runs the smoke test in Playwright's bundled Chromium and, with `hotReload`, a `dotnet watch` hot reload test. It never runs the Visual Studio Installer for internal channels, and never updates, modifies, or repairs an instance. System-only runs, the public Visual Studio install, and hot reload have each passed on a box.
 
-A bundle is a Markdown file whose fenced blocks tagged `json akadevmon` describe one System-only run; `.agency/bundles/spike-02-ja-vs18.md` is the example. Pass it with `-Bundle (Resolve-Path <path>)` instead of `-ConfigPath` in steps 2 and 5. The script compiles it into a System-only configuration with the same validation, and fails with "not supported yet" for anything it cannot run. Never edit a bundle to get around such an error.
+A bundle is a Markdown file whose fenced blocks tagged `json akadevmon` describe one System-only run; `.agency/bundles/spike-03-ja-vs18.md` is the example, and it creates its box if it is missing. Pass it with `-Bundle (Resolve-Path <path>)` instead of `-ConfigPath` in steps 2 and 5. The script compiles it into a System-only configuration with the same validation, and fails with "not supported yet" for anything it cannot run, such as resetting a box. Never edit a bundle to get around such an error.
 
 In both modes, the host verifies the result itself.
 
@@ -100,7 +100,7 @@ In both modes, the host verifies the result itself.
 
    If validation, Azure preflight, or resolving the Visual Studio build or a .NET SDK fails, report the exact failure and stop.
 3. Present the printed steps and artifacts without alteration. Also summarize:
-   - the Dev Center endpoint, project, and box, its printed state, and whether a missing box would be created, which is billed;
+   - the Dev Center endpoint, project, and box, its printed state, and whether a missing box would be created, in which pool and image, which is billed and is not deleted afterwards;
    - the printed mode;
    - the Playwright browser, smoke URL, headed or headless, the NuGet sources, and the timeouts;
    - each .NET SDK version and SHA-512, and whether `latest` was resolved just now;

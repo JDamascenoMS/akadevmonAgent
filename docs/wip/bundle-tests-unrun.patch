@@ -236,7 +236,7 @@ index 5f66a81..4b85da1 100644
 +        }
 +
 +        It 'pins public Visual Studio only online' {
-+            $config = (ConvertFrom-DevBoxBundle -Path (Join-Path $script:root '.agency\bundles\spike-02-ja-vs18.md')).Config
++            $config = (ConvertFrom-DevBoxBundle -Path (Join-Path $script:root '.agency\bundles\spike-03-ja-vs18.md')).Config
 +            { Resolve-DevBoxVisualStudioTarget -Config $config -Offline } | Should -Throw '*can only be planned online*'
 +            Mock -ModuleName AzureDevVm Get-DevBoxPublicVsBootstrapper {
 +                $target = New-TestPublicVsTarget
@@ -506,12 +506,12 @@ index 5f66a81..4b85da1 100644
 +    }
 +
 +    It 'compiles the runnable bundle to a System-only run with public Visual Studio and hot reload' {
-+        $bundle = ConvertFrom-DevBoxBundle -Path (Join-Path $script:root '.agency\bundles\spike-02-ja-vs18.md')
++        $bundle = ConvertFrom-DevBoxBundle -Path (Join-Path $script:root '.agency\bundles\spike-03-ja-vs18.md')
 +        $bundle.ProfilePath | Should -BeExactly (Join-Path $script:root '.agency\devbox.vsvendors.profile.json')
 +        @($bundle.Tests | ForEach-Object { "$($_.id)=$($_.kind)" }) | Should -Be @('smoke=playwright-smoke', 'hot-reload=dotnet-watch-hot-reload')
 +        $config = $bundle.Config
-+        $config.devBox.name | Should -BeExactly 'akadevmon-spike-02'
-+        $config.devBox.createIfMissing | Should -BeFalse
++        $config.devBox.name | Should -BeExactly 'akadevmon-spike-03'
++        $config.devBox.createIfMissing | Should -BeTrue; $config.devBox.pool | Should -BeExactly 'VSVendors'
 +        $config.devCenter.project | Should -BeExactly 'VSVendors'
 +        $config.playwright.browser | Should -BeExactly 'chromium'
 +        $config.playwright.headless | Should -BeFalse
@@ -567,9 +567,9 @@ index 5f66a81..4b85da1 100644
 +        @{ Case = 'an unknown key'; Expected = "*unknown key 'extra' in the bundle*"; Add = '{ "extra": 1 }' }
 +        @{ Case = 'an Azure VM'; Expected = '*machine.azureVm is not supported yet*'; Machine = '{ "target": "devbox", "profile": "profile.json", "devBox": { "name": "a" }, "azureVm": {} }' }
 +        @{ Case = 'an Azure VM target'; Expected = "*machine.target 'azureVm' is not supported yet*"; Machine = '{ "target": "azureVm", "profile": "profile.json", "devBox": { "name": "a" } }' }
-+        @{ Case = 'a Dev Box pool'; Expected = '*machine.devBox.pool is not supported yet*'; Machine = '{ "target": "devbox", "profile": "profile.json", "devBox": { "name": "a", "pool": "p" } }' }
++        @{ Case = 'creating a Dev Box without a pool'; Expected = '*machine.devBox.pool is required when createIfMissing is true*'; Machine = '{ "target": "devbox", "profile": "profile.json", "devBox": { "name": "a", "createIfMissing": true } }' }
 +        @{ Case = 'a Dev Box reset'; Expected = '*machine.devBox.reset is not supported yet*'; Machine = '{ "target": "devbox", "profile": "profile.json", "devBox": { "name": "a", "reset": true } }' }
-+        @{ Case = 'creating the Dev Box'; Expected = '*createIfMissing is not supported yet*'; Machine = '{ "target": "devbox", "profile": "profile.json", "devBox": { "name": "a", "createIfMissing": true } }' }
++        @{ Case = 'a createIfMissing that is not a boolean'; Expected = '*createIfMissing must be true or false*'; Machine = '{ "target": "devbox", "profile": "profile.json", "devBox": { "name": "a", "pool": "p", "createIfMissing": "yes" } }' }
 +        @{ Case = 'a missing profile'; Expected = "*machine.profile 'other.json' was not found*"; Machine = '{ "target": "devbox", "profile": "other.json", "devBox": { "name": "a" } }' }
 +        @{ Case = 'internal Visual Studio int.main'; Expected = "*visualStudio.channel 'int.main' is not supported yet*"; Add = '{ "visualStudio": { "majorVersion": 18, "channel": "int.main", "edition": "Enterprise", "workloads": ["Microsoft.VisualStudio.Workload.ManagedDesktop"] } }' }
 +        @{ Case = 'internal Visual Studio IntPreview'; Expected = "*visualStudio.channel 'IntPreview' is not supported yet*"; Add = '{ "visualStudio": { "majorVersion": 18, "channel": "IntPreview", "edition": "Enterprise", "workloads": ["Microsoft.VisualStudio.Workload.ManagedDesktop"] } }' }

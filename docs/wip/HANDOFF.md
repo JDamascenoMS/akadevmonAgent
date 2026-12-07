@@ -20,7 +20,7 @@ This folder lets you continue on another machine. The work came from a local Cop
 - **The runnable bundle commits on top** (2026-12-07): the hot reload trial (`10d002e`), then the bundle reader, the public VS step, the hot reload step, their checks and the docs. See "Runnable bundle".
 - **Docs in this folder:**
   - `plan-internal-vs-headed-playwright.md`: the main living plan (design, phases, decisions, spike-01 results).
-  - `akadevmon-bundle.example.md`: the proposed declarative bundle (machine → Windows and localization → SDK → VS → tests). The appendix lists what PR #2 supports and what spike-02 proved. The runnable subset is `.agency/bundles/spike-02-ja-vs18.md`.
+  - `akadevmon-bundle.example.md`: the proposed declarative bundle (machine → Windows and localization → SDK → VS → tests). The appendix lists what PR #2 supports and what spike-02 proved. The runnable subset is `.agency/bundles/spike-03-ja-vs18.md`.
   - `test-plan-bundle-gaps.md`: the gap test plan (Waves 0–3) with the **live results table for spike-02**.
   - `bundle-tests-unrun.patch`: Pester tests for the bundle work that were written but never run (see "Runnable bundle").
   - `spike/`: the scripts used for the Wave 0 experiments (see "Spike harness").
@@ -209,8 +209,8 @@ The host logs are in `host/escalations.log` of the run's evidence folder. The ev
 
 ### Unproven
 
-- The escalation thresholds come from 3 boots plus run 2. Only the nudge path has run live; the escalation restart has not.
-- A fresh language pack install through the run (the `running` polls) has not run live, because spike-02 already had the pack. The spike proved the detached install separately.
+- The escalation thresholds come from 3 boots plus run 2. Only the nudge path has run live; the escalation restart has not. (Since proven: the escalation restart ran live on spike-03; see "Box creation".)
+- A fresh language pack install through the run (the `running` polls) has not run live, because spike-02 already had the pack. The spike proved the detached install separately. (Since proven on spike-03: 16 min.)
 - A restart during the language install is untested.
 - The customization-task time limit is unknown.
 - That the first sign-in shows a Japanese UI.
@@ -219,12 +219,12 @@ The host logs are in `host/escalations.log` of the run's evidence folder. The ev
 
 A bundle `.md` that the user can plan and apply from PowerShell, outside Copilot. It holds only items already proven on spike-02 with nobody signed in. How to run it: `README.md`, "Run a bundle yourself".
 
-- **`.agency/bundles/spike-02-ja-vs18.md`:** spike-02; ja-JP with Tokyo Standard Time; .NET SDK 10.0.404; public VS 18 Release Enterprise with ManagedDesktop, en-US and ja-JP, `ifInstalled: keep`; tests `smoke` (bundled Chromium, feed proxy) and `hot-reload` (`dotnet watch`, port 5199); `afterRun: keep`, `taskMinutes: 20`. The profile `.agency/devbox.vsvendors.profile.json` holds the tenant and Dev Center.
+- **`.agency/bundles/spike-02-ja-vs18.md`** (renamed to `spike-03-ja-vs18.md` for box creation; see "Box creation" below): spike-02; ja-JP with Tokyo Standard Time; .NET SDK 10.0.404; public VS 18 Release Enterprise with ManagedDesktop, en-US and ja-JP, `ifInstalled: keep`; tests `smoke` (bundled Chromium, feed proxy) and `hot-reload` (`dotnet watch`, port 5199); `afterRun: keep`, `taskMinutes: 20`. The profile `.agency/devbox.vsvendors.profile.json` holds the tenant and Dev Center.
 - **Entry:** `scripts/Invoke-DevBoxRun.ps1 -Bundle <file.md> -Plan`, then `-Apply -ExpectedPlanHash <hash>`. Give exactly one of `-ConfigPath` or `-Bundle`. The plan prints the bundle, the tests, VS, the bootstrapper and hot reload.
 - **`ConvertFrom-DevBoxBundle`** (module):
   - Reads only fences tagged exactly `json akadevmon`; any other info string containing `akadevmon`, or an unclosed fence, is an error. Top-level keys are merged (a duplicate is an error); `test` blocks are collected in order.
   - Maps the bundle to a System-only config (`playwright.browser` `chromium`) and validates it with `Assert-DevBoxConfig -ConfigJson`, so the schema and mode rules are the same as for `-ConfigPath`.
-  - Fails with "not supported yet" for: `createIfMissing`, `pool`, `reset`, `azureVm`; `inputMethods`, Windows `version` and `architecture`; `windowsSdk` and SDK `quality`; internal VS channels, a VS `version` other than `latest`, `includeRecommended`, `minimumVersion`, `maxAttempts`; `dotnet-test` and `agent` tests, Edge, test `source`, `projectPath`, `settingsPath`, `filter`, `evidence`, `timeoutMinutes`, `expect`; `afterRun` other than `keep`, `secretScan: false`, run `timeoutMinutes`, `vsMaxAttempts` and `evidence`.
+  - Fails with "not supported yet" for: `reset`, `azureVm` (`createIfMissing` and `pool` are supported since "Box creation" below); `inputMethods`, Windows `version` and `architecture`; `windowsSdk` and SDK `quality`; internal VS channels, a VS `version` other than `latest`, `includeRecommended`, `minimumVersion`, `maxAttempts`; `dotnet-test` and `agent` tests, Edge, test `source`, `projectPath`, `settingsPath`, `filter`, `evidence`, `timeoutMinutes`, `expect`; `afterRun` other than `keep`, `secretScan: false`, run `timeoutMinutes`, `vsMaxAttempts` and `evidence`.
   - Tests: exactly one `playwright-smoke` test, listed first, plus at most one `dotnet-watch-hot-reload` test.
 - **Public VS step** (`Invoke-DevBoxVisualStudioStep`, `scripts/devbox/Install-DevBoxVisualStudio.ps1`):
   - The plan follows `aka.ms/vs/18/stable`, downloads the bootstrapper, checks that its SHA-256 matches the URL and that Microsoft signed it, and reads the channel build. URL, SHA-256, signer, version and channel build are in the plan hash, so a new public release needs a new approval. `-Offline` refuses it.
@@ -249,7 +249,31 @@ A bundle `.md` that the user can plan and apply from PowerShell, outside Copilot
   | Complete, fetch (2 chunks), verify (962 s) | 111 s | Secret scan clean |
 
 - **Bug found live and fixed:** the first Apply (run `20261207-025653-601e`) failed at staging with "Run … has already started". The VS step runs before staging and wrote `vs-install.json` into `verify\<run>`, and `Write-DevBoxFile.ps1` treats any `verify\<run>` folder as a started run. The mocked tests couldn't catch it, because they mock both box scripts. Fix: the VS step keeps `vs-install.json` and `vs-logs\` in `C:\ProgramData\akadevmon\vs\runs\<run>`, and `Complete-DevBoxRun.ps1` copies them into `system\`. The run gate is unchanged. The second Apply above passed with the fix.
-- **Not exercised live:** a new VS install through the run's own task (`started`, `running`, `done`, the log copy into `vs-logs`), because the spike's instance was there and was kept.
+- **Not exercised live:** a new VS install through the run's own task (`started`, `running`, `done`, the log copy into `vs-logs`), because the spike's instance was there and was kept. Done since; see "Box creation".
+
+## Box creation (2026-12-07)
+
+The user asked to test creating the box. `akadevmon-spike-02` was deleted (its settings were recorded first; `delete` took 275 s) to free the quota slot, and the bundle was renamed `.agency/bundles/spike-03-ja-vs18.md`, with `machine.devBox` `{ name: akadevmon-spike-03, pool: VSVendors, createIfMissing: true }`.
+
+- **Bundle reader:** `machine.devBox` allows `name`, `pool` and `createIfMissing`. `createIfMissing` must be a boolean; when it is true, `pool` is required. `reset` is still "not supported yet".
+- **Create** (`Start-DevBoxIfNeeded`, `Wait-DevBoxProvisioned`): `dev-box create --no-wait`, then poll `Get-DevBoxState` every 60 s for up to 90 min (`$script:DevBoxCreateMinutes`). NotFound is tolerated for 3 polls after the create. `Creating`, `Provisioning`, `Updating`, `Starting` and `Stopping` keep waiting; `Succeeded` and `ProvisionedWithWarning` continue; any other state fails with the box's error code and message. A timeout leaves the box as it is and says to apply the same plan again. Apply never deletes a box. An existing box that is still provisioning is waited for the same way (adopted). `host-facts.json` records `devBox` `{Created, Started, Minutes}`.
+- **Plan:** step 1 says the box is created if missing and waited for. When the box is missing, preflight checks read-only that the pool exists (`dev pool show`) and that the user has a free slot (`maxDevBoxesPerUser` from `dev project show` against `dev-box list --user-id me`), and prints the pool's image. The box state is not in the plan hash: the hash was the same before the create and after it, so the approved apply command also works for a rerun.
+- **Tests:** 3 new mocked tests in the "Dev Box state" describe (wait until provisioned, timeout without delete, failed provisioning), 11/11 passing. The reader cases in `bundle-tests-unrun.patch` were updated but are still unrun.
+- **Live run: Passed**, all 16 checks, first try, 96 min. Run `20261207-102856-4b40`, plan hash `36250d78…`, evidence in the session's `devbox-evidence` folder. Times are since Apply started:
+
+  | Step | Took | Result |
+  |---|---|---|
+  | Create (0 → 38.6 min) | 38.4 min | `Creating` 1 min, then `Provisioning`, then `Succeeded` |
+  | Language pack (→ 59 min) | 20.5 min | After boot: nudge n1, then n2 at 3 min; installed from scratch in 16 min (10 status checks) |
+  | Localization (→ 80 min) | 21 min | Group `NotStarted` after n1, so the **escalation restart ran live for the first time** at 8 min (restart 3.7 min, then n2); applied; planned restart; read-back after n1 and n2. ja-JP, Tokyo, for SYSTEM, the welcome screen and new users |
+  | Prepare, .NET SDK (→ 82.5 min) | 2.5 min | 10.0.404 `installed` |
+  | Visual Studio (→ 89 min) | 6.3 min | **New install through the run's task:** exit 0 in 304 s; 18.12.12412.261 complete, launchable, ManagedDesktop, en-US and ja-JP; 4 `dd_*` logs in `system\vs-logs`. IMDS and vsdrop attempts from the IntPreview update check were noise. IntPreview 18.15.12505.45 unchanged |
+  | Stage, smoke (→ 92 min) | 3 min | Exit codes 0; headed Chromium; png, webm, trace |
+  | Hot reload (→ 93 min) | 1 min | Ready 13.7 s; `HR_V2` 1 s after the edit from PID 11892 (`changes applied in 883ms`); 4 processes ended, port 5199 free |
+  | Complete, fetch (3 chunks), verify (→ 96 min) | 3 min | Secret scan clean |
+
+- **No bugs found** in this run; nothing was changed after the plan.
+- **Still unproven:** a restart during the language pack or VS install; reset; a create in an unhealthy pool; the first sign-in in Japanese.
 
 ## The work in progress (spec)
 
@@ -299,16 +323,13 @@ These are the Dev Box product gaps found on spike-02 (evidence in `test-plan-bun
 
 ## Live resources
 
-- **`akadevmon-spike-02`** (Dev Center project `VSVendors`; endpoint in `.agency/devbox.system.example.json`). It is **Running**, and nobody has ever signed in to it.
-  - Installed: Windows 11 Ent 25H2; VS IntPreview 18.15.12505.45 (complete, launchable); public VS Enterprise 18.12.1 at `C:\Program Files\Microsoft Visual Studio\18\Enterprise` (ManagedDesktop, en-US and ja-JP; from trial 1a); .NET SDK 11.0.100 and pinned 10.0.404; the ja-JP language pack.
-  - Localization is **ja-JP** (system locale, display language, formats, Tokyo Standard Time) for the machine, the welcome screen and new users. Live run 2 set it, and the two bundle runs on 2026-12-07 applied it again, each with one restart. Nobody has signed in since. The next sign-in is the first one, which checks whether the UI is Japanese.
-  - Leftovers:
-    - `C:\ProgramData\akadevmon\probe\locmachine-orig.json` and the run 2 files under `C:\ProgramData\akadevmon`.
-    - From the bundle runs: `runs\` and `verify\` for `20261207-025653-601e` (failed at staging; its `verify` folder holds only `vs-install.json`) and `20261207-030931-4866` (passed), and `vs\runs\20261207-030931-4866\vs-install.json`. No `akadevmon-vs` task was registered, because VS was `present` both times.
-    - From trial 1a: `probe\pubvs\` (bootstrapper, `log.txt`, `dd-logs.zip`), `probe\pubvs-use\`, and the SYSTEM scheduled task `akadevmon-probe-pubvs` (no trigger).
-    - From the hot reload trial: `probe\hotreload\` (the app, `log.txt`, the watch logs, `v1.png`, `v2.png`) and the SYSTEM scheduled task `akadevmon-probe-hotreload` (no trigger, `Ready`). No process from it is still running.
-  - **Billing:** the pool has `stopOnNoConnect` disabled, so the box runs until the scheduled stop (2026-12-08 06:00Z). Hibernate it when you're done: `az devcenter dev dev-box hibernate`.
-  - The quota is full (4 boxes). **Never delete a box without asking.**
+- **`akadevmon-spike-03`** (Dev Center project `VSVendors`, pool `VSVendors`, image `vs-vendors` 2026.1206.0, Windows 11 Enterprise 25H2, `general_i_16c64gb2048ssd_v2`; endpoint in `.agency/devbox.vsvendors.profile.json`). Created by the bundle run on 2026-12-07 (10:29Z). It is **Running**, and nobody has ever signed in to it.
+  - Installed by the run: the ja-JP language pack; .NET SDK 10.0.404 (next to the image's 11.0.100); public VS Enterprise 18.12.1 at `C:\Program Files\Microsoft Visual Studio\18\Enterprise` (ManagedDesktop, en-US and ja-JP). The image's VS IntPreview 18.15.12505.45 is unchanged.
+  - Localization is **ja-JP** (system locale, display language, formats, Tokyo Standard Time) for the machine, the welcome screen and new users. The next sign-in is the first one, which checks whether the UI is Japanese.
+  - Leftovers: `C:\ProgramData\akadevmon\runs\`, `verify\` and `vs\runs\` for run `20261207-102856-4b40`, plus the language and VS installers' logs under `C:\ProgramData\akadevmon`. The `akadevmon-lang` and `akadevmon-vs` scheduled tasks unregister themselves once their status is read. The box has no probe leftovers.
+  - **Billing:** the pool has `stopOnNoConnect` disabled and `stopOnDisconnect` at 60 min; active hours 8–22 America/Los_Angeles. Hibernate it when you're done: `az devcenter dev dev-box hibernate`.
+  - The quota is full again (4 of 4 boxes: spike-03 plus the user's JulioDBBox, JulioAnotherBox and JulioDesk). **Never delete a box without asking.**
+- `akadevmon-spike-02` was **deleted** on 2026-12-07 to free the slot. Its settings before the delete are in the session's `create-run\spike-02-before-delete.json`. Its Japanese first-sign-in check moves to spike-03.
 - `akadevmon-spike-01` was deleted.
 
 ## Facts that cost time to learn
@@ -334,18 +355,18 @@ These are the Dev Box product gaps found on spike-02 (evidence in `test-plan-bun
 1. ~~Finish the work in progress above, then fix and add the Pester tests (mocked az; no live calls).~~ Done; see "Code state". ~~Prove it with a live System-only run.~~ Run 2 passed; see "Live System-only run". Pushed (`origin/main` `424541f`).
 2. **VS without a sign-in.** ~~Trial 1a: public VS as SYSTEM~~ passed (see the Guard above). Internal VS (int.main) from an offline layout in Blob Storage (option A) waits for your decision on storage.
    - ~~Hot reload as SYSTEM~~ passed (2026-12-07): `dotnet watch` reloaded an edit into the running app with the same PID in 1 s. See `test-plan-bundle-gaps.md`, "Hot reload trial". IDE hot reload in VS needs a user session.
-3. **Needs one connect to spike-02.**
+3. **Needs one connect to spike-03** (spike-02 was deleted).
    - First check that the first sign-in shows a Japanese UI.
    - Open the VS Installer and sign in there, then disconnect without signing out.
    - Then run the user-session tests: 0.1 resume and product run, 1.1 int.main install, 0.4 user part, 0.6 UI capture, 1.3.
-4. ~~Write the bundle parser and schema~~ The runnable subset is done (see "Runnable bundle"). Still to do:
+4. ~~Write the bundle parser and schema~~ The runnable subset is done (see "Runnable bundle"), ~~including create~~ (see "Box creation"). Still to do:
    - Apply and run the skipped tests (`bundle-tests-unrun.patch`).
-   - The rest of `akadevmon-bundle.example.md`: create or reset, internal VS (needs a layout or a sign-in), modifying an instance, `dotnet-test` and agent tests, repo sources, other `afterRun` actions.
-   - What an escalation restart does to a running VS install.
-   - A new VS install through the run's own task; both live bundle runs found the spike's instance and kept it.
+   - The rest of `akadevmon-bundle.example.md`: reset, internal VS (needs a layout or a sign-in), modifying an instance, `dotnet-test` and agent tests, repo sources, other `afterRun` actions.
+   - What a restart does to a running language pack or VS install.
+   - ~~A new VS install through the run's own task~~ passed on spike-03 (304 s).
 5. Remaining waves:
    - 0.5 needs an Azure DevOps repo.
-   - Wave 2 needs a free box slot.
+   - Wave 2 needs a free box slot; 2.1 (create from a pool, localized before the first sign-in) is done except the first sign-in check.
    - Wave 3 is the Azure VM path, including the managed-identity VS install test.
 
 ## Spike harness (`spike/`)
